@@ -21,8 +21,9 @@ from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     run_post_process_pass,
 )
+from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
@@ -135,6 +136,24 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
 
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
     _resolve_engram_config(server_args)
+
+    if (
+        cfg.enable_hisparse
+        and cfg.cuda_graph_config.decode.backend != Backend.DISABLED
+        and supports_dsv4_indexer_offload(
+            model_config_of(server_args).hf_config, cfg.device
+        )
+    ):
+        # The host consumes this step's Q and completed index-K writes before
+        # returning logical indices to the GPU swap-in kernel.
+        declare_resolution(
+            server_args,
+            "apply_deepseek_v4_defaults",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+            ),
+        )
+        logger.info("Disabling decode CUDA graphs for the HiSparse CPU C4 indexer.")
 
     if cfg.dsv4_attn_backend == "auto":
         declare_resolution(

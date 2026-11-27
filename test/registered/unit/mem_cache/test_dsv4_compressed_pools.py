@@ -314,6 +314,19 @@ class TestDSV4CompressedPools(CustomTestCase):
                     expected = kv_entries(4) + indexer_entries + kv_entries(128)
                 actual = list(zip(*pool.get_contiguous_buf_infos()))
                 self.assertEqual(actual, expected)
+                if not unified:
+                    pool.offload_c4_indexer = True
+                    indexer.host_buffers = [
+                        torch.empty_like(b) for b in indexer_buffers
+                    ]
+                    host_entries = [
+                        (b.data_ptr(), b.nbytes, b[0].nbytes)
+                        for b in indexer.host_buffers
+                    ]
+                    self.assertEqual(
+                        list(zip(*pool.get_contiguous_buf_infos())),
+                        kv_entries(4) + host_entries + kv_entries(128),
+                    )
 
     def test_shared_state_factory_preserves_layouts(self):
         pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)

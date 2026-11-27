@@ -33,6 +33,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
     is_minimax_sparse,
     is_unlimited_ocr_v2,
+    supports_dsv4_indexer_offload,
     uses_compressed_kv_attention,
     uses_minimax_m3_packed_nvfp4_kv,
 )
@@ -1390,6 +1391,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
             self.c4_shrink_factor = parse_hisparse_config().host_to_device_ratio
+            if supports_dsv4_indexer_offload(cfg.hf_config, kvc.device):
+                self.indexer_bytes_per_token = 0
         else:
             self.c4_shrink_factor = 1
         assert self.c4_shrink_factor >= 1

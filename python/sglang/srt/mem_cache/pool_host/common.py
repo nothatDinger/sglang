@@ -674,6 +674,36 @@ def _resolve_device_accessible_ptr_fn():
     return get_device_accessible_ptr
 
 
+def alloc_mapped_host_buffer(
+    shape: tuple[int, ...], dtype: torch.dtype, target_device: str | torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a pinned host allocation and its non-owning accelerator view."""
+    from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
+
+    device = torch.device(target_device)
+    index = device.index
+    if index is None:
+        index = torch.get_device_module(device).current_device()
+    if device.type == "xpu":
+        # SYCL host USM uses the same pointer in a kernel and on the CPU.
+        host = alloc_with_pin_memory_xpu(shape, dtype, "cpu", True, None)
+        ptr = host.data_ptr()
+    else:
+        assert device.type == "cuda"
+        host = alloc_with_pin_memory(shape, dtype, "cpu", True, None)
+        resolve = _resolve_device_accessible_ptr_fn()
+        ptr = resolve(host, index) if resolve is not None else host.data_ptr()
+    view = tensor_from_pointer(
+        ptr,
+        host.nbytes,
+        shape=shape,
+        dtype=dtype,
+        device_id=index,
+        device_type=device.type,
+    )
+    return host.zero_(), view
+
+
 def make_kernel_ptr_table(
     tensors: list[torch.Tensor],
     target_device: torch.device | str,

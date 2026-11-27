@@ -38,6 +38,7 @@ from sglang.srt.configs.model_config import (
     is_q8_raw_fp8_nope_layout,
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
+    supports_dsv4_indexer_offload,
     uses_compressed_kv_attention,
 )
 from sglang.srt.distributed.utils import get_pp_indices
@@ -2190,7 +2191,14 @@ class KVCacheConfigurator:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
             kv_layout_kwargs = dict(
-                kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
+                kv_layout=kv_layout,
+                compressed_kv_layout=compressed_kv_layout,
+                offload_c4_indexer=(
+                    get_memory().enable_hisparse
+                    and supports_dsv4_indexer_offload(
+                        self.model_config.hf_config, self.device
+                    )
+                ),
             )
             if self.model_config.mla_layer_ids:
                 from sglang.srt.mem_cache.ernie55_memory_pool import (

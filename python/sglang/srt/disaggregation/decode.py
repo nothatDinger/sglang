@@ -882,14 +882,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if self.scheduler.enable_hisparse and isinstance(
             self.token_to_kv_pool, DeepSeekV4TokenToKVPool
         ):
-            device_kv_data_ptrs, device_kv_data_lens, device_kv_item_lens = (
+            pool_ptrs, pool_lens, pool_item_lens = (
                 self.token_to_kv_pool.get_contiguous_buf_infos()
             )
             c4_layer_num = self.scheduler.hisparse_coordinator.mem_pool_host.layer_num
-            kv_data_ptrs += device_kv_data_ptrs[c4_layer_num:]
-            kv_data_lens += device_kv_data_lens[c4_layer_num:]
-            kv_item_lens += device_kv_item_lens[c4_layer_num:]
-            kv_data_mem_kinds += ["VRAM"] * len(device_kv_data_ptrs[c4_layer_num:])
+            # Wire order is C4 KV (already registered), C4 indexer, C128 KV.
+            kv_data_ptrs += pool_ptrs[c4_layer_num:]
+            kv_data_lens += pool_lens[c4_layer_num:]
+            kv_item_lens += pool_item_lens[c4_layer_num:]
+            host_entries = (
+                len(self.token_to_kv_pool.c4_indexer_kv_pool.host_buffers)
+                if self.token_to_kv_pool.offload_c4_indexer
+                and self.token_to_kv_pool.c4_indexer_kv_pool is not None
+                else 0
+            )
+            kv_data_mem_kinds += ["DRAM"] * host_entries
+            kv_data_mem_kinds += ["VRAM"] * (
+                len(pool_ptrs) - c4_layer_num - host_entries
+            )
         num_draft_entries = 0
         if self.draft_token_to_kv_pool is not None:
             # Draft KV shares target virtual ids. Unified target KV is transferred
@@ -2298,10 +2308,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             and not _is_fake_transfer(decode_req.req)
         ):
-            # alloc_logical_only() already allocated the shared logical pages
-            # used by the indexer and draft KV. These device buffers do not
-            # use target sparse physical slots; carry logical page IDs beside
-            # the independently allocated target host page IDs.
+            # Indexer, C128 and draft KV use the shared logical page IDs even
+            # when index-K is on the host. Only C4 KV uses target host page IDs.
             full_kv_indices = self.req_to_token_pool.req_to_token[
                 decode_req.req.kv.req_pool_idx,
                 prefix_len:fill_len,

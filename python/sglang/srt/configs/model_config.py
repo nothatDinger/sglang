@@ -480,6 +480,17 @@ def is_deepseek_v4(config) -> bool:
     )
 
 
+def supports_dsv4_indexer_offload(config, device: str) -> bool:
+    # Flash and Pro share an architecture name. Use the checkpoint geometry
+    # so local, renamed and quantized Flash checkpoints follow the same path.
+    return (
+        str(device).partition(":")[0] in ("cuda", "xpu")  # CUDA includes ROCm.
+        and _hf_arch(config) == "DeepseekV4ForCausalLM"
+        and _hf_attr(config, "model_type") == "deepseek_v4"
+        and _hf_attr(config, "hidden_size") == 4096
+    )
+
+
 def is_ernie5_5(config) -> bool:
     return _hf_arch(config) in ERNIE5_5_ARCHS
 

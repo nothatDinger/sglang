@@ -193,6 +193,11 @@ class PagedIndexerMetadata:
     rows_per_request: int = 1
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
+    cpu_decode: bool = False
+    # Shared by every offloaded CSA layer in this decode step.
+    cpu_inputs: Optional[tuple[torch.Tensor, List[int]]] = field(
+        init=False, repr=False, default=None
+    )
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     deep_gemm_metadata: Any = field(init=False, repr=False)
     # The request of each query row of a chunk (all rows if unchunked) when the
@@ -212,6 +217,14 @@ class PagedIndexerMetadata:
     )
 
     def __post_init__(self):
+        if self.cpu_decode:
+            lengths = self.compressed_seq_lens.reshape(-1).tolist()
+            pages = -(-max(lengths, default=0) // self.compressed_page_size)
+            table = self.page_table[:, :pages].to(device="cpu", dtype=torch.int32)
+            self.cpu_inputs = (table, lengths)
+            self.deep_gemm_metadata = None
+            self.topk_metadata = torch.empty(0, device="cpu")
+            return
         if (
             is_hip() or is_xpu() or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ) and not self.force_deep_gemm_metadata:
@@ -399,6 +412,7 @@ class PagedIndexerMetadata:
             "rows_per_chunk",
             "mqa_logits_budget_bytes",
             "topk_metadata_chunks",
+            "cpu_inputs",
         ]
         copy_metadata(
             src=other,
@@ -412,6 +426,7 @@ class PagedIndexerMetadata:
                 "use_topk_v2",
                 "rows_per_request",
                 "deep_gemm_varlen",
+                "cpu_decode",
             ],
             copy_fields=copy_fields,
             assign_fields=assign_fields,

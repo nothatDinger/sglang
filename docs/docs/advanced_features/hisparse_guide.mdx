@@ -44,7 +44,9 @@ Prefill GPU  ──RDMA──▶  Decode Host Pool (CPU pinned memory)
                      swap-in kernel (on-demand top-k)
 ```
 
-For DeepSeek V4, the direct-to-host path writes only C4 KV into the decode host pool. The c4_indexer and C128 KV remain device-to-device transfers.
+For DeepSeek V4, the prefill instance sends C4 KV to the decode host pool and C128 KV to the decode GPU. On DeepSeek-V4-Flash with CUDA, ROCm, or Intel XPU, each CSA layer also receives its index keys and scales in pinned host memory. Budget 132 host bytes per compressed token per CSA layer for FP8 index keys, or 68 bytes for FP4.
+
+With `--enable-hisparse`, DeepSeek-V4-Flash uses eager decode. The CPU scores the paged index keys, applies ReLU to each head, weights and sums the heads, and selects the top-k compressed token positions. The GPU uses these positions for HiSparse swap-in and attention. The CPU extension builds on first use with a C++ compiler, OpenMP and Ninja. It uses AVX-512F when the host supports it.
 
 ## Server Arguments
 

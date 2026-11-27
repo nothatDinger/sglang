@@ -575,6 +575,7 @@ class DeepSeekV4IndexerPool(KVCache):
         end_layer: Optional[int] = None,
         use_fp4_indexer: Optional[bool] = None,
         global_page_size: Optional[int] = None,
+        offload_to_cpu: bool = False,
     ):
         super().__init__(
             size,
@@ -593,6 +594,8 @@ class DeepSeekV4IndexerPool(KVCache):
             use_fp4_indexer = get_exec().kernel.enable_deepseek_v4_fp4_indexer
         self.use_fp4_indexer = use_fp4_indexer
         self.uses_aiter_fp4_layout = _is_hip and self.use_fp4_indexer
+        self.offload_to_cpu = offload_to_cpu
+        self.host_buffers: List[torch.Tensor] = []
         # Low-ratio pools round to nearest even; c4 keeps threshold rounding.
         self.index_k_rne = False
         # aiter's row-group page-8 layout inside each page (pack_kv_cache): page size and shapes
@@ -613,6 +616,18 @@ class DeepSeekV4IndexerPool(KVCache):
         num_pages = _num_dsv4_physical_kv_pages(
             self.size, self.page_size, self.global_page_size
         )
+
+        def allocate(shape):
+            if not self.offload_to_cpu:
+                return torch.zeros(shape, dtype=torch.uint8, device=self.device)
+            from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
+
+            host, view = alloc_mapped_host_buffer(shape, torch.uint8, self.device)
+            self.host_buffers.append(host)
+            # Prefill and incremental compressor stores use the original packed
+            # layout directly in host memory, including on the compression stream.
+            return view
+
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
@@ -621,32 +636,20 @@ class DeepSeekV4IndexerPool(KVCache):
             ):
                 if self.uses_aiter_fp4_layout:
                     self.index_k_payload_buffer = [
-                        torch.zeros(
-                            (num_pages, 1, 4, self.page_size, 16),
-                            dtype=torch.uint8,
-                            device=self.device,
-                        ).view(torch.float4_e2m1fn_x2)
+                        allocate((num_pages, 1, 4, self.page_size, 16)).view(
+                            torch.float4_e2m1fn_x2
+                        )
                         for _ in range(self.layer_num)
                     ]
                     self.index_k_scale_buffer = [
-                        torch.zeros(
-                            (num_pages, 1, 4, self.page_size),
-                            dtype=torch.uint8,
-                            device=self.device,
-                        )
+                        allocate((num_pages, 1, 4, self.page_size))
                         for _ in range(self.layer_num)
                     ]
                     self.index_k_with_scale_buffer = None
                     return
 
                 self.index_k_with_scale_buffer = [
-                    torch.zeros(
-                        num_pages,
-                        page_bytes,
-                        dtype=self.index_k_with_scale_buffer_dtype,
-                        device=self.device,
-                    )
-                    for _ in range(self.layer_num)
+                    allocate((num_pages, page_bytes)) for _ in range(self.layer_num)
                 ]
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -663,6 +666,17 @@ class DeepSeekV4IndexerPool(KVCache):
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         return self.index_k_with_scale_buffer[layer_id]
+
+    def get_host_buffers(
+        self, layer_id: int
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        payload = self.host_buffers[layer_id]
+        scales = (
+            self.host_buffers[self.layer_num + layer_id]
+            if self.uses_aiter_fp4_layout
+            else None
+        )
+        return payload, scales
 
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
         """2D page rows: fused key/scale for CUDA FP8 or FP4; separate payload
@@ -1024,6 +1038,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    offload_c4_indexer = False
 
     def __init__(
         self,
@@ -1057,6 +1072,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         is_draft_worker: bool = False,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         compressed_kv_layout: Optional[str] = None,
+        offload_c4_indexer: bool = False,
     ):
         super().__init__(
             swa_size,
@@ -1077,6 +1093,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             KVLayout.V41_NEW,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
+        self.offload_c4_indexer = offload_c4_indexer
         c4_logical_size = c128_size * 32
 
         self.max_num_reqs = max_num_reqs
@@ -1462,7 +1479,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 index_pages_per_full_page = (
                     slots_per_full_page // indexer_pool.page_size
                 )
-            for buf in indexer_pool.contiguous_page_row_buffers():
+            if ratio == 4 and self.offload_c4_indexer:
+                buffers = [buf.flatten(1) for buf in indexer_pool.host_buffers]
+            else:
+                buffers = indexer_pool.contiguous_page_row_buffers()
+            for buf in buffers:
                 assert buf.ndim == 2, f"expected 2D buffer, got {buf.ndim}D"
                 data_ptrs.append(buf.data_ptr())
                 data_lens.append(buf.nbytes)
@@ -1935,6 +1956,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             device,
             enable_memory_saver,
             global_page_size=global_page_size,
+            offload_to_cpu=self.offload_c4_indexer,
         )
 
     def _make_compress_state_pool(
@@ -2287,6 +2309,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         return self._indexer_pool(compress_ratio).get_index_k_with_scale_buffer(
             compress_layer_id
         )
+
+    def get_host_index_k_buffers(
+        self, layer_id: int
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        self.wait_layer_transfer(layer_id)
+        local_layer = self.layer_mapping[layer_id].compress_layer_id
+        return self.c4_indexer_kv_pool.get_host_buffers(local_layer)
 
     def low_ratio_index_k_is_split(self, layer_id: int) -> bool:
         """Whether the layer's index-K pool keeps payload and scale in the split

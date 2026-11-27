@@ -517,6 +517,17 @@ def topk_transform_paged_from_metadata(
         )
 
 
+def _match_indexer_rows(
+    tensor: torch.Tensor, query_rows: int, value: int
+) -> torch.Tensor:
+    if tensor.shape[0] == query_rows:
+        return tensor
+    if tensor.shape[0] > query_rows:
+        return tensor[:query_rows]
+    pad = (0, 0) * (tensor.dim() - 1) + (0, query_rows - tensor.shape[0])
+    return F.pad(tensor, pad, value=value)
+
+
 class C4IndexerBackendMixin:
     def __init__(self):
         super().__init__()
@@ -833,6 +844,99 @@ class C4IndexerBackendMixin:
                 q_lora_quant=q_lora_quant,
             )
 
+        query_rows = (
+            q_indexer[0].shape[0] if c4_indexer.use_fp4_indexer else q_indexer.shape[0]
+        )
+        c4_sparse_page_indices = _match_indexer_rows(
+            core_metadata.c4_sparse_page_indices, query_rows, value=-1
+        )
+        indexer_capturer = get_global_indexer_capturer()
+        capture_enabled = indexer_capturer is not None
+
+        hisparse_coordinator = self.hisparse_coordinator
+        hisparse_decode = (
+            hisparse_coordinator is not None and forward_batch.forward_mode.is_decode()
+        )
+
+        raw_indices = None
+        if core_metadata.c4_sparse_raw_indices is not None:
+            raw_indices = core_metadata.c4_sparse_raw_indices
+        elif capture_enabled:
+            raw_indices = torch.empty_like(c4_sparse_page_indices)
+        elif hisparse_decode:
+            raw_indices = hisparse_coordinator.raw_indices_buffer[
+                : c4_sparse_page_indices.size(0)
+            ]
+
+        if indexer_metadata.cpu_decode:
+            from sglang.srt.layers.attention.dsv4.cpu_indexer import cpu_index_topk
+
+            assert hisparse_decode and raw_indices is not None
+            host_table, lengths = indexer_metadata.cpu_inputs
+            indices = cpu_index_topk(
+                q_indexer,
+                weights,
+                token_to_kv_pool.get_host_index_k_buffers(c4_indexer.layer_id),
+                host_table,
+                lengths[: forward_batch.req_pool_indices.numel()],
+                raw_indices.shape,
+                page_size=indexer_metadata.compressed_page_size,
+                fp8_dtype=FP8_DTYPE,
+                preshuffle=aiter_can_use_preshuffle_paged_mqa(),
+                weight_scale=c4_indexer.weight_scale,
+            )
+            raw_indices.copy_(indices, non_blocking=True)
+        else:
+            self._score_c4_indexer_on_device(
+                c4_indexer,
+                forward_batch,
+                q_indexer,
+                weights,
+                c4_sparse_page_indices,
+                raw_indices,
+            )
+
+        if hisparse_coordinator is not None:
+            if hisparse_decode:
+                compress_layer_id = token_to_kv_pool.layer_mapping[
+                    c4_indexer.layer_id
+                ].compress_layer_id
+                core_metadata.c4_sparse_page_indices = (
+                    hisparse_coordinator.swap_in_selected_pages(
+                        req_pool_indices=forward_batch.req_pool_indices,
+                        compressed_seq_lens=indexer_metadata.compressed_seq_lens,
+                        top_k_result=raw_indices,
+                        layer_id=compress_layer_id,
+                    )
+                )
+            else:
+                # flash_mla C4 attention requires int32 page indices.
+                core_metadata.c4_sparse_page_indices = (
+                    token_to_kv_pool.c4_kv_pool.translate_loc_to_hisparse_device(
+                        core_metadata.c4_sparse_page_indices
+                    ).to(torch.int32)
+                )
+
+        if capture_enabled:
+            compress_layer_id = token_to_kv_pool.layer_mapping[
+                c4_indexer.layer_id
+            ].compress_layer_id
+            indexer_capturer.capture(compress_layer_id, raw_indices)
+
+    def _score_c4_indexer_on_device(
+        self,
+        c4_indexer: C4Indexer,
+        forward_batch: ForwardBatch,
+        q_indexer: IndexerQuery,
+        weights: torch.Tensor,
+        c4_sparse_page_indices: torch.Tensor,
+        raw_indices: Optional[torch.Tensor],
+    ) -> None:
+        token_to_kv_pool = self.token_to_kv_pool
+        metadata = self.forward_metadata
+        indexer_metadata = metadata.indexer_metadata
+        query_rows = c4_sparse_page_indices.size(0)
+        use_aiter_fp4 = c4_indexer.use_fp4_indexer and is_hip()
         use_fp4_indexer = c4_indexer.use_fp4_indexer
 
         if use_aiter_fp4:
@@ -878,23 +982,14 @@ class C4IndexerBackendMixin:
         else:
             from deep_gemm import fp8_paged_mqa_logits as fn
 
-        query_rows = q_indexer[0].shape[0] if use_fp4_indexer else q_indexer.shape[0]
-
-        def match_num_queries(tensor: torch.Tensor, value: int) -> torch.Tensor:
-            if tensor.shape[0] == query_rows:
-                return tensor
-            if tensor.shape[0] > query_rows:
-                return tensor[:query_rows]
-            pad = (0, 0) * (tensor.dim() - 1) + (0, query_rows - tensor.shape[0])
-            return F.pad(tensor, pad, value=value)
-
-        c4_seq_lens = match_num_queries(
-            indexer_metadata.compressed_seq_lens, value=0 if use_aiter_fp4 else 1
+        c4_seq_lens = _match_indexer_rows(
+            indexer_metadata.compressed_seq_lens,
+            query_rows,
+            value=0 if use_aiter_fp4 else 1,
         )
         _c4sl = c4_seq_lens
-        page_table = match_num_queries(indexer_metadata.page_table, value=0)
-        c4_sparse_page_indices = match_num_queries(
-            core_metadata.c4_sparse_page_indices, value=-1
+        page_table = _match_indexer_rows(
+            indexer_metadata.page_table, query_rows, value=0
         )
         _use_tilelang = (
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.get() and not use_fp4_indexer
@@ -921,24 +1016,6 @@ class C4IndexerBackendMixin:
                 c4_seq_lens=c4_seq_lens,
                 query_rows=query_rows,
             )
-
-        indexer_capturer = get_global_indexer_capturer()
-        capture_enabled = indexer_capturer is not None
-
-        hisparse_coordinator = self.hisparse_coordinator
-        hisparse_decode = (
-            hisparse_coordinator is not None and forward_batch.forward_mode.is_decode()
-        )
-
-        raw_indices = None
-        if core_metadata.c4_sparse_raw_indices is not None:
-            raw_indices = core_metadata.c4_sparse_raw_indices
-        elif capture_enabled:
-            raw_indices = torch.empty_like(c4_sparse_page_indices)
-        elif hisparse_decode:
-            raw_indices = hisparse_coordinator.raw_indices_buffer[
-                : c4_sparse_page_indices.size(0)
-            ]
 
         all_rows = slice(0, _c4sl.shape[0])
 
@@ -1119,33 +1196,6 @@ class C4IndexerBackendMixin:
                     )
             else:
                 run_paged_indexer(all_rows, deep_gemm_metadata)
-
-        if hisparse_coordinator is not None:
-            if hisparse_decode:
-                compress_layer_id = token_to_kv_pool.layer_mapping[
-                    c4_indexer.layer_id
-                ].compress_layer_id
-                core_metadata.c4_sparse_page_indices = (
-                    hisparse_coordinator.swap_in_selected_pages(
-                        req_pool_indices=forward_batch.req_pool_indices,
-                        compressed_seq_lens=indexer_metadata.compressed_seq_lens,
-                        top_k_result=raw_indices,
-                        layer_id=compress_layer_id,
-                    )
-                )
-            else:
-                # flash_mla C4 attention requires int32 page indices.
-                core_metadata.c4_sparse_page_indices = (
-                    token_to_kv_pool.c4_kv_pool.translate_loc_to_hisparse_device(
-                        core_metadata.c4_sparse_page_indices
-                    ).to(torch.int32)
-                )
-
-        if capture_enabled:
-            compress_layer_id = token_to_kv_pool.layer_mapping[
-                c4_indexer.layer_id
-            ].compress_layer_id
-            indexer_capturer.capture(compress_layer_id, raw_indices)
 
 
 class C4Indexer(nn.Module):
