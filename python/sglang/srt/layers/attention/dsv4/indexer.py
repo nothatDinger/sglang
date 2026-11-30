@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     aiter_q_indexer_fp4,
     logits_rows_per_chunk,
 )
+from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
@@ -36,10 +37,12 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
 from sglang.srt.layers.attention.dsv4.metadata import (
+    HiSparsePrefillShard,
     NonPagedIndexerPlan,
     PagedIndexerMetadata,
     iter_row_chunks,
 )
+from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_row_bytes,
     mqa_logits_rows_per_chunk,
@@ -528,6 +531,18 @@ def _match_indexer_rows(
     return F.pad(tensor, pad, value=value)
 
 
+def _is_eager_c4_extend(batch: ForwardBatch, metadata: PagedIndexerMetadata) -> bool:
+    return (
+        batch.forward_mode == ForwardMode.EXTEND
+        and batch._original_forward_mode is None
+        and batch.tbo_parent_token_range is None
+        and not metadata.use_prefill_cuda_graph
+        and not is_in_tc_piecewise_cuda_graph()
+        and not is_in_breakable_cuda_graph()
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
 class C4IndexerBackendMixin:
     def __init__(self):
         super().__init__()
@@ -625,13 +640,7 @@ class C4IndexerBackendMixin:
             return False
         # The gather plan is built from eager, child-local ForwardBatch metadata.
         # Rewritten, TBO-split, and graph-backed batches must use the paged path.
-        if (
-            forward_batch.forward_mode != ForwardMode.EXTEND
-            or forward_batch._original_forward_mode is not None
-            or forward_batch.tbo_parent_token_range is not None
-            or forward_batch.batch_size != 1
-            or indexer_metadata.use_prefill_cuda_graph
-        ):
+        if forward_batch.batch_size != 1:
             return False
         if (
             c4_indexer.use_fp4_indexer
@@ -639,14 +648,9 @@ class C4IndexerBackendMixin:
             or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ):
             return False
-        if (
-            get_parallel().attn_cp_size != 1
-            or self.hisparse_coordinator is not None
-            or is_in_tc_piecewise_cuda_graph()
-            or is_in_breakable_cuda_graph()
-        ):
+        if get_parallel().attn_cp_size != 1 or self.hisparse_coordinator is not None:
             return False
-        return not torch.cuda.is_current_stream_capturing()
+        return _is_eager_c4_extend(forward_batch, indexer_metadata)
 
     def _get_nonpaged_indexer_plan(
         self,
@@ -937,6 +941,55 @@ class C4IndexerBackendMixin:
             ].compress_layer_id
             indexer_capturer.capture(compress_layer_id, raw_indices)
 
+    def _hisparse_prefill_shard(
+        self,
+        forward_batch: ForwardBatch,
+        c4_indexer: C4Indexer,
+        metadata: PagedIndexerMetadata,
+        num_rows: int,
+        topk: int,
+    ) -> Optional[HiSparsePrefillShard]:
+        # Gate only on settings and shapes shared by the attention-TP group.
+        # A 4096-token chunk of one prompt has 4096 independent scoring rows.
+        if (
+            self.hisparse_coordinator is None
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+            or forward_batch.eager_mixed_as_extend
+            or not self.token_to_kv_pool.offload_c4_indexer
+            or not envs.SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD.get()
+            or not is_cuda()
+            or c4_indexer.use_fp4_indexer
+            or num_rows < 512
+            or num_rows != metadata.page_table.size(0)
+            or num_rows != metadata.compressed_seq_lens.numel()
+            or metadata.page_table.dtype != torch.int32
+            or metadata.page_table.stride(1) != 1
+            or topk % 4
+            or metadata.rows_per_request != 1
+            or not _is_eager_c4_extend(forward_batch, metadata)
+        ):
+            return None
+        if metadata.hisparse_prefill_shard is not None:
+            return metadata.hisparse_prefill_shard
+        parallel = get_parallel()
+        world = parallel.attn_tp_size
+        if world == 1 or parallel.attn_cp_size != 1:
+            return None
+        partition = RowShard(
+            group=parallel.attn_tp_group,
+            rank=parallel.attn_tp_rank,
+            world=world,
+            row_align=1,
+        )
+        # Each local paged scoring kernel needs at least one query. This check
+        # uses the last rank's start, so all ranks take the same fallback.
+        if (world - 1) * partition.rows_per_rank(num_rows) >= num_rows:
+            return None
+        metadata.hisparse_prefill_shard = HiSparsePrefillShard.build(
+            metadata, partition
+        )
+        return metadata.hisparse_prefill_shard
+
     def _score_c4_indexer_on_device(
         self,
         c4_indexer: C4Indexer,
@@ -946,9 +999,67 @@ class C4IndexerBackendMixin:
         c4_sparse_page_indices: torch.Tensor,
         raw_indices: Optional[torch.Tensor],
     ) -> None:
+        indexer_metadata = self.forward_metadata.indexer_metadata
+        num_rows, topk = c4_sparse_page_indices.shape
+        shard = self._hisparse_prefill_shard(
+            forward_batch, c4_indexer, indexer_metadata, num_rows, topk
+        )
+        if shard is None:
+            self._score_c4_rows(
+                c4_indexer,
+                forward_batch,
+                q_indexer,
+                weights,
+                c4_sparse_page_indices,
+                raw_indices,
+                indexer_metadata,
+            )
+            return
+
+        assert isinstance(q_indexer, torch.Tensor)
+        rows = shard.rows
+        local = c4_sparse_page_indices.new_empty(
+            (shard.partition.rows_per_rank(num_rows), topk)
+        )
+        local_rows = rows.stop - rows.start
+        if local_rows < local.size(0):
+            local[local_rows:].fill_(-1)
+        self._score_c4_rows(
+            c4_indexer,
+            forward_batch,
+            q_indexer[rows],
+            weights[rows],
+            c4_sparse_page_indices[rows],
+            local[:local_rows],
+            shard.local_metadata,
+        )
+        # Exchange logical positions. Physical page allocations may differ
+        # across TP ranks. Reuse the final output for the gather when possible.
+        if raw_indices is None:
+            shard.partition.gather_into(c4_sparse_page_indices, local)
+        else:
+            gathered = raw_indices[:num_rows]
+            shard.partition.gather_into(gathered, local)
+            c4_sparse_page_indices.copy_(gathered)
+        topk_page_table_transform_(
+            c4_sparse_page_indices,
+            indexer_metadata.page_table,
+            shard.row_batch,
+            indexer_metadata.compressed_page_size,
+        )
+
+    def _score_c4_rows(
+        self,
+        c4_indexer: C4Indexer,
+        forward_batch: ForwardBatch,
+        q_indexer: IndexerQuery,
+        weights: torch.Tensor,
+        c4_sparse_page_indices: torch.Tensor,
+        raw_indices: Optional[torch.Tensor],
+        indexer_metadata: PagedIndexerMetadata,
+    ) -> None:
         token_to_kv_pool = self.token_to_kv_pool
         metadata = self.forward_metadata
-        indexer_metadata = metadata.indexer_metadata
         query_rows = c4_sparse_page_indices.size(0)
         use_aiter_fp4 = c4_indexer.use_fp4_indexer and is_hip()
         use_fp4_indexer = c4_indexer.use_fp4_indexer

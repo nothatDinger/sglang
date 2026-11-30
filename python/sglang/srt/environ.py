@@ -2212,6 +2212,9 @@ class Envs:
     # OpenMP threads per rank for HiSparse C4 decode scoring. Zero divides the
     # available CPU budget among this node's model workers.
     SGLANG_DSV4_CPU_INDEXER_THREADS = EnvInt(0)
+    # Split eager CUDA prefill query rows across attention-TP workers when
+    # the Flash C4 index cache lives in host memory.
+    SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD = EnvBool(True)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.

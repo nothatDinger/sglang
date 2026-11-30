@@ -14,11 +14,13 @@ from sglang.srt.layers.attention.dsv4.indexer import (
     topk_transform_pytorch_vectorized,
 )
 from sglang.srt.layers.attention.dsv4.metadata import (
+    HiSparsePrefillShard,
     NonPagedIndexerPlan,
     PagedIndexerMetadata,
     iter_row_chunks,
     plan_indexer_row_chunks,
 )
+from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.layers.attention.mqa_logits_utils import (
     MQA_LOGITS_MAX_BYTES_ROCM,
     mqa_logits_budget_bytes,
@@ -43,6 +45,41 @@ _ISSUE_ALIGNED_COLS = 93184
 
 
 class TestDSV4PagedIndexerMetadata(CustomTestCase):
+    def test_hisparse_shard_plans_use_local_sequence_lengths(self):
+        # The last chunk of a 32K prompt spans 7168..8192 compressed keys.
+        lengths = (28672 + torch.arange(4097, dtype=torch.int32)) // 4
+        partition = RowShard(group=None, rank=7, world=8, row_align=1)
+        with (
+            patch.dict(
+                sys.modules, {"deep_gemm": SimpleNamespace(get_num_sms=lambda: 120)}
+            ),
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
+            envs.SGLANG_OPT_USE_JIT_INDEXER_METADATA.override(True),
+            patch(
+                "sglang.kernels.ops.attention.dsv4.get_paged_mqa_logits_metadata",
+                side_effect=lambda lens, page, sms: lens.clone(),
+            ) as plan_logits,
+            patch(
+                "sglang.kernels.ops.attention.dsv4.plan_topk_v2",
+                side_effect=lambda lens: lens.clone(),
+            ) as plan_topk,
+        ):
+            meta = PagedIndexerMetadata(
+                256, 64, torch.zeros(4097, 128, dtype=torch.int32), lengths, True
+            )
+            shard = HiSparsePrefillShard.build(meta, partition)
+        self.assertEqual(shard.rows, slice(3591, 4097))
+        local = lengths[shard.rows]
+        self.assertEqual(plan_logits.call_count, 2)
+        self.assertEqual(plan_topk.call_count, 2)
+        torch.testing.assert_close(
+            shard.local_metadata.deep_gemm_metadata, local[:, None]
+        )
+        torch.testing.assert_close(shard.local_metadata.topk_metadata, local)
+        torch.testing.assert_close(
+            shard.local_metadata.page_table, meta.page_table[shard.rows]
+        )
+
     def test_sm120_fp4_forces_deep_gemm_metadata(self):
         expected = torch.tensor([[0, 0], [1, 0]], dtype=torch.int32)
         deep_gemm = SimpleNamespace(

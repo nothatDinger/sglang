@@ -58,6 +58,8 @@ Use `--disable-decode-cuda-graph` to run decode eagerly. Intel XPU also uses eag
 
 With attention tensor parallelism and `attn_cp_size=1`, each rank scores a share of a multi-row decode batch. The ranks exchange only the selected logical positions before each local HiSparse swap-in. Single-row batches skip this collective. This applies to eager and CUDA Graph decode.
 
+During eager FP8 prefill on NVIDIA GPUs with attention TP and `attn_cp_size=1`, each GPU scores a share of the query tokens in chunks of at least 512 rows. The GPUs read their host-resident index keys, exchange the selected logical positions, and map them through their local page tables. For example, a 4096-token chunk from one prompt gives each of eight attention TP ranks 512 queries to score. To compare input throughput with replicated scoring, set `SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD=0` and use the same `--chunked-prefill-size` for both runs.
+
 The CPU extension builds on first use with a C++ compiler, OpenMP and Ninja. It uses AVX-512F when the host supports it. By default it divides the CPU budget from the process affinity and cgroup v2 quota among the local model workers. Set `SGLANG_DSV4_CPU_INDEXER_THREADS` to a positive integer to choose the maximum scoring threads per rank, for example when each rank already has a dedicated CPU set.
 
 To track progress, start the server with `SGLANG_LOG_FORWARD_ITERS=1`. The periodic decode log includes the forward iteration and generation throughput. The `#full token` and `#gpu token` fields report cache pool occupancy.

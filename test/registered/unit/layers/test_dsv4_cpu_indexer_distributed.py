@@ -1,5 +1,6 @@
-"""Exercise the eager host TopK and its captured collective on real process groups."""
+"""Compare sharded HiSparse prefill and decode TopK on real process groups."""
 
+from contextlib import ExitStack
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,10 +12,14 @@ import torch.multiprocessing as mp
 
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+from sglang.srt.layers.attention.dsv4 import indexer as c4
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     CPUDecodeIndexer,
     cpu_index_topk,
 )
+from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
@@ -82,6 +87,141 @@ def _check_rank(rank, device, indexer):
                 torch.testing.assert_close(out.cpu(), expected)
 
 
+def _check_prefill_rank(rank, device, batch_sizes=(512, 513)):
+    # Give every rank identical logical keys at different physical addresses.
+    # An all-gather of physical slot IDs would return incorrect attention inputs.
+    native = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] in (
+        9,
+        10,
+    )
+    page, pages_per_req, topk = 64, 10, 512
+    heads = 64 if native else 2
+    num_pages = 2 * pages_per_req
+    payload = torch.zeros(num_pages, page * 132, dtype=torch.uint8)
+    keys = payload[:, : page * 128].view(c4.FP8_DTYPE).view(num_pages, page, 128)
+    keys[..., 0] = 1
+    keys[..., 1] = ((torch.arange(page) % 2) * 2 - 1).float().to(c4.FP8_DTYPE)
+    scales = payload[:, page * 128 :].view(torch.float32)
+    scales.copy_(
+        1 + torch.arange(num_pages * page).view_as(scales) / (num_pages * page)
+    )
+    perm = (torch.arange(num_pages) + 3 * rank + 1) % num_pages
+    if device.type == "cuda":
+        from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
+
+        host, mapped = alloc_mapped_host_buffer(payload.shape, payload.dtype, device)
+    else:
+        host = mapped = torch.empty_like(payload)
+    host.index_copy_(0, perm, payload)
+    backend = c4.C4IndexerBackendMixin()
+    backend.hisparse_coordinator = object()
+    backend.token_to_kv_pool = SimpleNamespace(
+        offload_c4_indexer=True, get_index_k_with_scale_buffer=lambda layer_id: mapped
+    )
+    backend.dsa_topk_backend = (
+        DSATopKBackend.SGL_KERNEL if native else DSATopKBackend.TORCH
+    )
+    layer = SimpleNamespace(use_fp4_indexer=False, layer_id=0, index_topk=topk)
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        batch_size=2,
+        _original_forward_mode=None,
+        eager_mixed_as_extend=False,
+        tbo_parent_token_range=None,
+    )
+
+    def map_slots(indices, table, row_batch, page_size):
+        safe = indices.clamp_min(0)
+        slots = (
+            table[row_batch.long()[:, None], safe.long() // page_size] * page_size
+            + safe % page_size
+        )
+        return indices.copy_(torch.where(indices >= 0, slots, -1))
+
+    with ExitStack() as stack:
+        stack.enter_context(envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(not native))
+        if device.type == "cpu":
+            stack.enter_context(patch.object(c4, "is_cuda", return_value=True))
+            stack.enter_context(
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                )
+            )
+            stack.enter_context(
+                patch.object(c4, "topk_page_table_transform_", side_effect=map_slots)
+            )
+        for rows in batch_sizes:
+            row = torch.arange(rows)
+            table = (
+                perm[(row % 2)[:, None] * pages_per_req + torch.arange(pages_per_req)]
+                .int()
+                .to(device)
+            )
+            lens = (row * 13 % (pages_per_req * page + 1)).int().to(device)
+            meta = PagedIndexerMetadata(
+                256, page, table, lens, backend.dsa_topk_backend.should_use_topk_v2()
+            )
+            backend.forward_metadata = SimpleNamespace(indexer_metadata=meta)
+            q = torch.zeros(rows, heads, 128)
+            q[:, :, 0] = 1
+            q[:, :, 1] = (row % 3 - 1)[:, None].float() * 0.5
+            q = q.to(device, c4.FP8_DTYPE)
+            weights = torch.full((rows, heads, 1), 1.0 / heads, device=device)
+            physical = torch.empty((rows, topk), dtype=torch.int32, device=device)
+            ref_physical, ref_raw = (
+                torch.empty_like(physical),
+                torch.empty_like(physical),
+            )
+            with envs.SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD.override(False):
+                backend._score_c4_indexer_on_device(
+                    layer, batch, q, weights, ref_physical, ref_raw
+                )
+                assert meta.hisparse_prefill_shard is None
+            with (
+                envs.SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD.override(True),
+                patch.object(
+                    backend, "_score_c4_rows", wraps=backend._score_c4_rows
+                ) as score,
+            ):
+                for obj, field, value in (
+                    (batch, "forward_mode", ForwardMode.DECODE),
+                    (batch, "eager_mixed_as_extend", True),
+                    (meta, "use_prefill_cuda_graph", True),
+                    (layer, "use_fp4_indexer", True),
+                    (backend.token_to_kv_pool, "offload_c4_indexer", False),
+                ):
+                    with patch.object(obj, field, value):
+                        assert (
+                            backend._hisparse_prefill_shard(
+                                batch, layer, meta, rows, topk
+                            )
+                            is None
+                        )
+                for raw in (None, torch.empty_like(physical)):
+                    backend._score_c4_indexer_on_device(
+                        layer, batch, q, weights, physical, raw
+                    )
+                    assert meta.hisparse_prefill_shard is not None
+                    owned = meta.hisparse_prefill_shard.rows
+                    assert (
+                        0
+                        < score.call_args.args[2].shape[0]
+                        == owned.stop - owned.start
+                        < rows
+                    )
+                    torch.testing.assert_close(
+                        physical.sort().values, ref_physical.sort().values
+                    )
+                    if raw is not None:
+                        torch.testing.assert_close(
+                            raw.sort().values, ref_raw.sort().values
+                        )
+                        torch.testing.assert_close(
+                            physical,
+                            map_slots(raw.clone(), table, row.to(device), page),
+                        )
+
+
 def _run_rank(rank, rendezvous, backend):
     torch.set_num_threads(1)
     device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
@@ -117,6 +257,7 @@ def _run_rank(rank, rendezvous, backend):
                 indexer = CPUDecodeIndexer(64)
             assert indexer.num_threads == 2
             _check_rank(rank, device, indexer)
+            _check_prefill_rank(rank, device)
             assert torch.get_num_threads() == 1
     finally:
         dist.destroy_process_group()

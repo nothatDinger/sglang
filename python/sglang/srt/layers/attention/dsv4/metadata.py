@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import logging
 import warnings
-from dataclasses import InitVar, dataclass, field, fields
+from dataclasses import InitVar, dataclass, field, fields, replace
 from typing import Any, Iterator, List, Optional
 
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.cpu_indexer import CPUDecodeIndexer
+from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_budget_bytes,
     mqa_logits_needs_budget_check,
@@ -181,6 +182,37 @@ class NonPagedIndexerPlan:
 
 
 @dataclass
+class HiSparsePrefillShard:
+    partition: RowShard
+    rows: slice
+    local_metadata: PagedIndexerMetadata
+    # The prefill table has one row per query token. Each rank maps the
+    # gathered request-relative selections through its own physical pages.
+    row_batch: torch.Tensor
+
+    @classmethod
+    def build(
+        cls, metadata: PagedIndexerMetadata, partition: RowShard
+    ) -> HiSparsePrefillShard:
+        num_rows = metadata.page_table.size(0)
+        rows = partition.local_rows(num_rows)
+        # Both kernel schedules use row-relative offsets. All CSA layers in
+        # this forward reuse the schedules built for this rank's rows.
+        return cls(
+            partition=partition,
+            rows=rows,
+            local_metadata=replace(
+                metadata,
+                page_table=metadata.page_table[rows],
+                compressed_seq_lens=metadata.compressed_seq_lens[rows],
+            ),
+            row_batch=torch.arange(
+                num_rows, device=metadata.page_table.device, dtype=torch.int32
+            ),
+        )
+
+
+@dataclass
 class PagedIndexerMetadata:
     page_size: int
     compressed_page_size: int
@@ -206,6 +238,9 @@ class PagedIndexerMetadata:
     deep_gemm_indices: Any = field(init=False, repr=False, default=None)
     topk_metadata: torch.Tensor = field(init=False, repr=False)
     nonpaged_plan: Optional[NonPagedIndexerPlan] = field(
+        init=False, repr=False, default=None
+    )
+    hisparse_prefill_shard: Optional[HiSparsePrefillShard] = field(
         init=False, repr=False, default=None
     )
     # Decided once per forward and shared by every layer's indexer call.
@@ -414,6 +449,7 @@ class PagedIndexerMetadata:
             "mqa_logits_budget_bytes",
             "topk_metadata_chunks",
             "cpu_indexer",
+            "hisparse_prefill_shard",
         ]
         copy_metadata(
             src=other,
@@ -433,6 +469,7 @@ class PagedIndexerMetadata:
             assign_fields=assign_fields,
         )
         self.nonpaged_plan = None
+        self.hisparse_prefill_shard = None
 
 
 def maybe_copy_inplace(dst, *, src) -> None:
