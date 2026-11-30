@@ -2,18 +2,71 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+logger = logging.getLogger(__name__)
+
+
+@cache
+def _available_cpus() -> int:
+    cpus = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else (os.cpu_count() or 1)
+    )
+    # A container's CFS quota can be smaller than its affinity mask. Also
+    # account for parent limits when the worker runs in a nested cgroup v2.
+    root = Path("/sys/fs/cgroup")
+    current = root
+    try:
+        for entry in Path("/proc/self/cgroup").read_text().splitlines():
+            if entry.startswith("0::") and ".." not in Path(entry[3:]).parts:
+                current = root / entry[3:].lstrip("/")
+                break
+        while current.is_relative_to(root):
+            limit = current / "cpu.max"
+            if limit.is_file():
+                quota, period = limit.read_text().split()
+                if quota != "max":
+                    cpus = min(cpus, max(1, int(quota) // int(period)))
+            current = current.parent
+    except OSError:
+        pass
+    return cpus
+
+
+@cache
+def _scoring_threads(
+    configured: int, cpus: int, local_ranks: int, shard_size: int
+) -> int:
+    if configured < 0:
+        raise ValueError("SGLANG_DSV4_CPU_INDEXER_THREADS must be nonnegative")
+    threads = configured or max(1, cpus // local_ranks)
+    logger.info(
+        "HiSparse C4 CPU indexer uses up to %d scoring threads per rank "
+        "(CPU budget %d, local model workers %d, row-sharding group size %d)",
+        threads,
+        cpus,
+        local_ranks,
+        shard_size,
+    )
+    return threads
 
 
 class CPUDecodeIndexer:
@@ -21,6 +74,31 @@ class CPUDecodeIndexer:
 
     def __init__(self, page_size: int):
         self.page_size = page_size
+        self.row_shard = None
+        local_ranks = 1
+        if torch.distributed.is_initialized():
+            parallel = get_parallel()
+            local_ranks = max(
+                1, parallel.launch_world_size * parallel.dp_size // parallel.nnodes
+            )
+            if parallel.attn_tp_size > 1 and parallel.attn_cp_size == 1:
+                self.row_shard = RowShard(
+                    group=parallel.attn_tp_group,
+                    rank=parallel.attn_tp_rank,
+                    world=parallel.attn_tp_size,
+                    row_align=1,
+                )
+        self.num_threads = _scoring_threads(
+            envs.SGLANG_DSV4_CPU_INDEXER_THREADS.get(),
+            _available_cpus(),
+            local_ranks,
+            self.row_shard.world if self.row_shard else 1,
+        )
+
+    def _shard_for(self, rows: int) -> RowShard | None:
+        # A single query has no row-level parallelism. Decide from the static
+        # output shape so every rank takes the same path during graph capture.
+        return self.row_shard if rows > 1 else None
 
     @eager_on_graph
     def prepare(
@@ -57,16 +135,48 @@ class CPUDecodeIndexer:
     ) -> None:
         # The layer-load wait from the pool must precede the query-ready event
         # so the CPU can safely read historical pages as soon as Q arrives.
+        self.row_slice = slice(0, out_shape[0])
+        shard = self._shard_for(out_shape[0])
+        if shard is not None:
+            self.row_slice = shard.local_rows(out_shape[0])
+            out_shape = (shard.rows_per_rank(out_shape[0]), out_shape[1])
+            if isinstance(q, tuple):
+                q = (q[0][self.row_slice], q[1][self.row_slice])
+            else:
+                q = q[self.row_slice]
+            weights = weights[self.row_slice]
         self.pending = _CPUIndexQuery(
             q,
             weights,
             pool.get_host_index_k_buffers(layer_id),
-            self.lengths[:num_reqs],
+            self.lengths[self.row_slice.start : min(num_reqs, self.row_slice.stop)],
             out_shape,
         )
 
-    @eager_on_graph
     def write_topk(
+        self,
+        out: torch.Tensor,
+        *,
+        fp8_dtype: torch.dtype,
+        preshuffle: bool,
+        weight_scale: float,
+    ) -> None:
+        shard = self._shard_for(out.size(0))
+        local = (
+            out
+            if shard is None
+            else out.new_empty((shard.rows_per_rank(out.size(0)), out.size(1)))
+        )
+        self._write_local_topk(
+            local, fp8_dtype=fp8_dtype, preshuffle=preshuffle, weight_scale=weight_scale
+        )
+        if shard is not None:
+            # All ranks, including padding-only ranks, issue this collective
+            # in the GPU segment that consumes the host TopK.
+            shard.gather_into(out, local)
+
+    @eager_on_graph
+    def _write_local_topk(
         self,
         out: torch.Tensor,
         *,
@@ -85,13 +195,14 @@ class CPUDecodeIndexer:
                 .record_event()
             )
         indices = pending.topk(
-            self.page_table,
+            self.page_table[self.row_slice],
             page_size=self.page_size,
             fp8_dtype=fp8_dtype,
             preshuffle=preshuffle,
             weight_scale=weight_scale,
-            stable_lengths=self.stable_lengths,
+            stable_lengths=self.stable_lengths[self.row_slice],
             writes_done=writes_done,
+            num_threads=self.num_threads,
         )
         # The next GPU segment consumes this buffer at its captured address.
         out.copy_(indices, non_blocking=True)
@@ -222,6 +333,7 @@ class _CPUIndexQuery:
         weight_scale: float,
         stable_lengths: list[int],
         writes_done: torch.Event | None = None,
+        num_threads: int = 1,
     ) -> torch.Tensor:
         result = torch.full(
             self.out_shape,
@@ -253,7 +365,14 @@ class _CPUIndexQuery:
             # A partial range always starts on a page boundary.
             pages = page_table[row, start // page_size :]
             return score(
-                query[row], weights[row], keys, scales, pages, end - start, values
+                query[row],
+                weights[row],
+                keys,
+                scales,
+                pages,
+                end - start,
+                values,
+                num_threads,
             )
 
         def select(row, logits):
@@ -292,6 +411,7 @@ def cpu_index_topk(
     fp8_dtype: torch.dtype,
     preshuffle: bool,
     weight_scale: float,
+    num_threads: int = 1,
 ) -> torch.Tensor:
     """Return compressed token positions per request, padded with -1."""
     return _CPUIndexQuery(q, weights, host_buffers, lengths, out_shape).topk(
@@ -301,4 +421,5 @@ def cpu_index_topk(
         preshuffle=preshuffle,
         weight_scale=weight_scale,
         stable_lengths=lengths,
+        num_threads=num_threads,
     )

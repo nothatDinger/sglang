@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ATen/ATen.h>
-#include <ATen/Parallel.h>
 #include <torch/csrc/utils/pybind.h>
 
 #include <algorithm>
@@ -54,7 +53,7 @@ template <bool FP4>
 at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
                         const at::Tensor &keys, const at::Tensor &scales,
                         const at::Tensor &pages, int64_t length,
-                        const at::Tensor &values) {
+                        const at::Tensor &values, int num_threads) {
   using Scale = std::conditional_t<FP4, uint8_t, float>;
   constexpr int groups = FP4 ? 4 : 8;
   for (const auto *t : {&query, &weights, &keys, &scales, &pages, &values})
@@ -79,6 +78,7 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
   TORCH_CHECK(page_size > 0 && pages.dim() == 1 && length >= 0 &&
                   length <= page_size * pages.numel(),
               "C4 length exceeds its page table");
+  TORCH_CHECK(num_threads >= 1, "C4 CPU indexer needs at least one thread");
   const auto table = pages.accessor<int32_t, 1>();
   for (int64_t p = 0; p < (length + page_size - 1) / page_size; ++p)
     TORCH_CHECK(table[p] >= 0 && table[p] < keys.size(0),
@@ -97,40 +97,47 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
   if (__builtin_cpu_supports("avx512f"))
     score = weighted_score_avx512;
 #endif
-  at::parallel_for(0, length, 32, [&](int64_t begin, int64_t end) {
+  // GPU model workers set ATen intra-op parallelism to one. Give only this
+  // kernel its own team and leave the process-wide thread setting in place.
+  const int workers = std::min<int64_t>(
+      num_threads, std::max<int64_t>(1, (length + 255) / 256));
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+  for (int64_t i = 0; i < length; ++i) {
     alignas(64) float key[kHeadDim];
-    for (int64_t i = begin; i < end; ++i) {
-      const int page = table[i / page_size];
-      const int slot = i % page_size;
-      const auto row = k[page][slot / kTile][slot % kTile];
-      const auto sf = s[page][slot / kTile][slot % kTile];
-      for (int g = 0; g < groups; ++g) {
-        const auto *bytes = row[g].data();
-        if constexpr (FP4) {
-          const uint32_t bits = uint32_t(sf[g]) << 23;
-          float scale;
-          std::memcpy(&scale, &bits, sizeof(scale));
-          for (int j = 0; j < kTile; ++j) {
-            key[32 * g + 2 * j] = lut[bytes[j] & 15] * scale;
-            key[32 * g + 2 * j + 1] = lut[bytes[j] >> 4] * scale;
-          }
-        } else {
-          for (int j = 0; j < kTile; ++j)
-            key[kTile * g + j] = lut[bytes[j]];
+    const int page = table[i / page_size];
+    const int slot = i % page_size;
+    const auto row = k[page][slot / kTile][slot % kTile];
+    const auto sf = s[page][slot / kTile][slot % kTile];
+    for (int g = 0; g < groups; ++g) {
+      const auto *bytes = row[g].data();
+      if constexpr (FP4) {
+        const uint32_t bits = uint32_t(sf[g]) << 23;
+        float scale;
+        std::memcpy(&scale, &bits, sizeof(scale));
+        for (int j = 0; j < kTile; ++j) {
+          key[32 * g + 2 * j] = lut[bytes[j] & 15] * scale;
+          key[32 * g + 2 * j + 1] = lut[bytes[j] >> 4] * scale;
         }
+      } else {
+        for (int j = 0; j < kTile; ++j)
+          key[kTile * g + j] = lut[bytes[j]];
       }
-      out[i] = score(q, key, w, heads);
-      if constexpr (!FP4)
-        out[i] *= sf[0];
     }
-  });
+    out[i] = score(q, key, w, heads);
+    if constexpr (!FP4)
+      out[i] *= sf[0];
+  }
   return logits;
 }
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("fp8_scores", &paged_scores<false>,
-        pybind11::call_guard<pybind11::gil_scoped_release>());
-  m.def("fp4_scores", &paged_scores<true>,
-        pybind11::call_guard<pybind11::gil_scoped_release>());
+  using namespace pybind11::literals;
+  auto bind = [&](const char *name, auto fn) {
+    m.def(name, fn, "query"_a, "weights"_a, "keys"_a, "scales"_a, "pages"_a,
+          "length"_a, "values"_a, "num_threads"_a = 1,
+          pybind11::call_guard<pybind11::gil_scoped_release>());
+  };
+  bind("fp8_scores", &paged_scores<false>);
+  bind("fp4_scores", &paged_scores<true>);
 }

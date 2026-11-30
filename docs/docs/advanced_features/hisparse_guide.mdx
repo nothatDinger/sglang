@@ -44,7 +44,11 @@ Prefill GPU  ──RDMA──▶  Decode Host Pool (CPU pinned memory)
                      swap-in kernel (on-demand top-k)
 ```
 
-For DeepSeek V4, the prefill instance sends C4 KV to the decode host pool and C128 KV to the decode GPU. On DeepSeek-V4-Flash with CUDA, ROCm, or Intel XPU, each CSA layer's index key cache and scales live entirely in pinned host memory. The GPU compressor writes directly to that allocation through a non-owning device mapping. Budget 132 host bytes per compressed token per CSA layer for FP8 index keys, or 68 bytes for FP4.
+For DeepSeek V4, the prefill instance sends C4 KV to the decode host pool and C128 KV to the decode GPU.
+
+### DeepSeek-V4-Flash index key cache
+
+DeepSeek-V4-Flash supports index key offload in standalone and PD-disaggregated servers. With HiSparse on CUDA, ROCm, or Intel XPU, each CSA layer's index key cache and scales live entirely in pinned host memory. The GPU compressor writes directly to that allocation through a non-owning device mapping. Budget 132 host bytes per compressed token per CSA layer for FP8 index keys, or 68 bytes for FP4.
 
 With `--enable-hisparse`, DeepSeek-V4-Flash uses breakable CUDA Graphs for decode by default on these platforms. At each CSA layer, a copy stream transfers the query and weights to the CPU as soon as they are ready. The GPU can append new compressed keys while the CPU scores the stable history. Each replay uses the current page table and physical write destinations to identify pages that may change, including pages shared between requests.
 
@@ -52,7 +56,11 @@ The CPU waits for the writer before scoring any affected page. It applies ReLU a
 
 Use `--disable-decode-cuda-graph` to run decode eagerly. Intel XPU also uses eager decode when you enable both `--enable-memory-saver` and `SGLANG_MEMORY_SAVER_CUDA_GRAPH=1`.
 
-The CPU extension builds on first use with a C++ compiler, OpenMP and Ninja. It uses AVX-512F when the host supports it.
+With attention tensor parallelism and `attn_cp_size=1`, each rank scores a share of a multi-row decode batch. The ranks exchange only the selected logical positions before each local HiSparse swap-in. Single-row batches skip this collective. This applies to eager and CUDA Graph decode.
+
+The CPU extension builds on first use with a C++ compiler, OpenMP and Ninja. It uses AVX-512F when the host supports it. By default it divides the CPU budget from the process affinity and cgroup v2 quota among the local model workers. Set `SGLANG_DSV4_CPU_INDEXER_THREADS` to a positive integer to choose the maximum scoring threads per rank, for example when each rank already has a dedicated CPU set.
+
+To track progress, start the server with `SGLANG_LOG_FORWARD_ITERS=1`. The periodic decode log includes the forward iteration and generation throughput. The `#full token` and `#gpu token` fields report cache pool occupancy.
 
 ## Server Arguments
 

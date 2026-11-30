@@ -300,12 +300,12 @@ class TestC4CPUIndexer(unittest.TestCase):
         writer.synchronize.side_effect = publish_key
         native_score = _cpu_kernel().fp8_scores
 
-        def score(q, w, k, s, pages, length, values):
+        def score(q, w, k, s, pages, length, values, num_threads):
             if not writer.synchronize.called:
                 visible = pages[: (length + 63) // 64].tolist()
                 self.assertNotIn(1, visible)
                 history_pages.append(visible)
-            return native_score(q, w, k, s, pages, length, values)
+            return native_score(q, w, k, s, pages, length, values, num_threads)
 
         with patch(
             "sglang.srt.layers.attention.dsv4.cpu_indexer._cpu_kernel",
