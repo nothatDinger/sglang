@@ -144,16 +144,26 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             model_config_of(server_args).hf_config, cfg.device
         )
     ):
-        # The host consumes this step's Q and completed index-K writes before
-        # returning logical indices to the GPU swap-in kernel.
-        declare_resolution(
-            server_args,
-            "apply_deepseek_v4_defaults",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
-            ),
-        )
-        logger.info("Disabling decode CUDA graphs for the HiSparse CPU C4 indexer.")
+        # Each CSA layer runs CPU TopK between the GPU index-K write and swap-in.
+        backend = Backend.BREAKABLE
+        if (
+            str(cfg.device).partition(":")[0] == "xpu"
+            and cfg.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        ):
+            # The memory saver's pauseable segment capture requires torch.cuda.graph.
+            backend = Backend.DISABLED
+        if cfg.cuda_graph_config.decode.backend != backend:
+            declare_resolution(
+                server_args,
+                "apply_deepseek_v4_defaults",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.DECODE, backend=backend
+                ),
+            )
+            logger.info(
+                "HiSparse CPU C4 indexer selected decode graph backend '%s'.", backend
+            )
 
     if cfg.dsv4_attn_backend == "auto":
         declare_resolution(

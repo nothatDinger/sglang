@@ -868,24 +868,19 @@ class C4IndexerBackendMixin:
                 : c4_sparse_page_indices.size(0)
             ]
 
-        if indexer_metadata.cpu_decode:
-            from sglang.srt.layers.attention.dsv4.cpu_indexer import cpu_index_topk
-
+        if indexer_metadata.cpu_indexer is not None:
             assert hisparse_decode and raw_indices is not None
-            host_table, lengths = indexer_metadata.cpu_inputs
-            indices = cpu_index_topk(
+            indexer_metadata.cpu_indexer.write_topk(
                 q_indexer,
                 weights,
-                token_to_kv_pool.get_host_index_k_buffers(c4_indexer.layer_id),
-                host_table,
-                lengths[: forward_batch.req_pool_indices.numel()],
-                raw_indices.shape,
-                page_size=indexer_metadata.compressed_page_size,
+                token_to_kv_pool,
+                c4_indexer.layer_id,
+                forward_batch.req_pool_indices.numel(),
+                raw_indices,
                 fp8_dtype=FP8_DTYPE,
                 preshuffle=aiter_can_use_preshuffle_paged_mqa(),
                 weight_scale=c4_indexer.weight_scale,
             )
-            raw_indices.copy_(indices, non_blocking=True)
         else:
             self._score_c4_indexer_on_device(
                 c4_indexer,

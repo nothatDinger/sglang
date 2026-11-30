@@ -1960,10 +1960,15 @@ class MQALayer(MqaAttentionBase):
         stream_kv = self.alt_streams[0]
         stream_compressor = self.alt_streams[1]
         stream_indexer = self.alt_streams[2]
+        run_indexer_on_side_stream = self.indexer is not None and not (
+            forward_batch.forward_mode.is_decode()
+            and attn_backend.forward_metadata.indexer_metadata.cpu_decode
+        )
 
         stream_kv.wait_stream(current_stream)
         stream_compressor.wait_stream(current_stream)
-        stream_indexer.wait_stream(current_stream)
+        if run_indexer_on_side_stream:
+            stream_indexer.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
         qkv_a: Optional[torch.Tensor] = None
@@ -1973,9 +1978,8 @@ class MQALayer(MqaAttentionBase):
             qkv_a_ready = current_stream.record_event()
 
         q_lora, q_for_wqb = self._compute_q_a(x_linear, qkv_a=qkv_a)
-        q_lora_ready = current_stream.record_event()
-
-        if self.indexer is not None:
+        if run_indexer_on_side_stream:
+            q_lora_ready = current_stream.record_event()
             with torch.cuda.stream(stream_indexer):
                 self.indexer(
                     x=x,
@@ -2003,7 +2007,18 @@ class MQALayer(MqaAttentionBase):
         q = self._compute_q_b(q_for_wqb, positions, q_out)
         current_stream.wait_stream(stream_kv)
         current_stream.wait_stream(stream_compressor)
-        current_stream.wait_stream(stream_indexer)
+        if run_indexer_on_side_stream:
+            current_stream.wait_stream(stream_indexer)
+        elif self.indexer is not None:
+            # CPU TopK ends the segment on the capture stream. The indexer can
+            # still fork its Q and weight projections and joins them before TopK.
+            self.indexer(
+                x=x,
+                q_lora=q_lora,
+                forward_batch=forward_batch,
+                attn_backend=attn_backend,
+                enable_multi_stream=True,
+            )
         del qkv_a
 
         return q

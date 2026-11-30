@@ -8,6 +8,7 @@ from typing import Any, Iterator, List, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.cpu_indexer import CPUDecodeIndexer
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_budget_bytes,
     mqa_logits_needs_budget_check,
@@ -194,8 +195,7 @@ class PagedIndexerMetadata:
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
     cpu_decode: bool = False
-    # Shared by every offloaded CSA layer in this decode step.
-    cpu_inputs: Optional[tuple[torch.Tensor, List[int]]] = field(
+    cpu_indexer: Optional[CPUDecodeIndexer] = field(
         init=False, repr=False, default=None
     )
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
@@ -218,10 +218,8 @@ class PagedIndexerMetadata:
 
     def __post_init__(self):
         if self.cpu_decode:
-            lengths = self.compressed_seq_lens.reshape(-1).tolist()
-            pages = -(-max(lengths, default=0) // self.compressed_page_size)
-            table = self.page_table[:, :pages].to(device="cpu", dtype=torch.int32)
-            self.cpu_inputs = (table, lengths)
+            self.cpu_indexer = CPUDecodeIndexer(self.compressed_page_size)
+            self.cpu_indexer.prepare(self.page_table, self.compressed_seq_lens)
             self.deep_gemm_metadata = None
             self.topk_metadata = torch.empty(0, device="cpu")
             return
@@ -412,7 +410,7 @@ class PagedIndexerMetadata:
             "rows_per_chunk",
             "mqa_logits_budget_bytes",
             "topk_metadata_chunks",
-            "cpu_inputs",
+            "cpu_indexer",
         ]
         copy_metadata(
             src=other,

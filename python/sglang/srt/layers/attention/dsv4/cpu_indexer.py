@@ -2,8 +2,60 @@
 
 from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
+
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+)
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+
+class CPUDecodeIndexer:
+    """Share the current step's host page table and lengths across its CSA layers."""
+
+    def __init__(self, page_size: int):
+        self.page_size = page_size
+
+    @eager_on_graph
+    def prepare(
+        self, page_table: torch.Tensor, compressed_seq_lens: torch.Tensor
+    ) -> None:
+        self.lengths = compressed_seq_lens.reshape(-1).tolist()
+        pages = -(-max(self.lengths, default=0) // self.page_size)
+        self.page_table = page_table[:, :pages].to(device="cpu", dtype=torch.int32)
+
+    @eager_on_graph
+    def write_topk(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        weights: torch.Tensor,
+        pool: "DeepSeekV4TokenToKVPool",
+        layer_id: int,
+        num_reqs: int,
+        out: torch.Tensor,
+        *,
+        fp8_dtype: torch.dtype,
+        preshuffle: bool,
+        weight_scale: float,
+    ) -> None:
+        indices = cpu_index_topk(
+            q,
+            weights,
+            pool.get_host_index_k_buffers(layer_id),
+            self.page_table,
+            self.lengths[:num_reqs],
+            out.shape,
+            page_size=self.page_size,
+            fp8_dtype=fp8_dtype,
+            preshuffle=preshuffle,
+            weight_scale=weight_scale,
+        )
+        # The next GPU segment consumes this buffer at its captured address.
+        out.copy_(indices, non_blocking=True)
 
 
 @cache

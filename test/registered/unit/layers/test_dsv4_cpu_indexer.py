@@ -1,6 +1,7 @@
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
@@ -8,7 +9,6 @@ from sglang.srt.arg_groups.deepseek_v4_hook import apply_deepseek_v4_defaults
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     _cpu_kernel,
     _dequantize_query,
@@ -25,6 +25,9 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    breakable_cuda_graph as bcg,
+)
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
@@ -41,32 +44,48 @@ register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 class TestC4CPUIndexer(unittest.TestCase):
     def test_graph_resolution_only_for_hisparse_flash_decode(self):
         arch = "DeepseekV4ForCausalLM"
-        for hisparse, hidden_size, backend in (
-            (True, 4096, Backend.DISABLED),
-            (False, 4096, Backend.FULL),
-            (True, 7168, Backend.FULL),
+        for device, hisparse, hidden_size, pause_graph, requested, expected in (
+            ("cuda", True, 4096, False, Backend.FULL, Backend.BREAKABLE),
+            ("cuda", True, 4096, True, Backend.FULL, Backend.BREAKABLE),
+            ("cuda", True, 4096, False, Backend.BREAKABLE, Backend.BREAKABLE),
+            ("cuda", True, 4096, False, Backend.DISABLED, Backend.DISABLED),
+            ("cuda", False, 4096, False, Backend.FULL, Backend.FULL),
+            ("cuda", True, 7168, False, Backend.FULL, Backend.FULL),
+            ("xpu", True, 4096, False, Backend.FULL, Backend.BREAKABLE),
+            ("xpu", True, 4096, True, Backend.FULL, Backend.DISABLED),
         ):
             hf = SimpleNamespace(
                 architectures=[arch], model_type="deepseek_v4", hidden_size=hidden_size
             )
             cfg = SimpleNamespace(
                 _model_config=SimpleNamespace(hf_config=hf),
-                device="cuda",
+                device=device,
                 enable_hisparse=hisparse,
+                enable_memory_saver=True,
                 engram_config=None,
-                cuda_graph_config=CudaGraphConfig(),
+                cuda_graph_config=CudaGraphConfig.from_dict(
+                    {"decode": {"backend": requested, "bs": [1, 4]}}
+                ),
                 kv_cache_dtype="fp8_e4m3",
                 dsv4_attn_backend="flashmla",
                 max_running_requests=32,
                 speculative_algorithm=None,
             )
             with (
-                self.subTest(hisparse=hisparse, hidden_size=hidden_size),
+                self.subTest(
+                    device=device,
+                    hisparse=hisparse,
+                    hidden_size=hidden_size,
+                    pause_graph=pause_graph,
+                    requested=requested,
+                ),
                 envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(False),
+                envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.override(pause_graph),
             ):
                 apply_deepseek_v4_defaults(cfg, arch)
                 resolved = resolved_view(cfg).cuda_graph_config
-                self.assertEqual(resolved.decode.backend, backend)
+                self.assertEqual(resolved.decode.backend, expected)
+                self.assertEqual(resolved.decode.bs, [1, 4])
                 self.assertEqual(resolved.prefill, cfg.cuda_graph_config.prefill)
 
     def test_flash_model_gate(self):
@@ -294,12 +313,102 @@ class TestC4CPUIndexer(unittest.TestCase):
                 keys[2, slot, 0] = 0
         pool.wait_layer_transfer.assert_called_with(19)
 
+    def test_multistream_decode_joins_before_cpu_indexer(self):
+        from sglang.srt.models.deepseek_v4 import MQALayer
+
+        main, kv, compressor, indexer = (Mock() for _ in range(4))
+        layer = Mock(fuse_wqa_wkv=False, alt_streams=[kv, compressor, indexer])
+        x = torch.empty(1)
+        layer._compute_q_a.return_value = (x, x)
+        backend = Mock()
+        backend.forward_metadata.indexer_metadata.cpu_decode = True
+
+        def run_indexer(**kwargs):
+            self.assertEqual(
+                main.wait_stream.call_args_list, [call(kv), call(compressor)]
+            )
+            self.assertTrue(kwargs["enable_multi_stream"])
+
+        layer.indexer.side_effect = run_indexer
+        with (
+            patch.object(torch.cuda, "current_stream", return_value=main),
+            patch.object(
+                torch.cuda, "stream", return_value=nullcontext()
+            ) as use_stream,
+        ):
+            MQALayer._forward_prepare_multi_stream(
+                layer, x, x, SimpleNamespace(forward_mode=ForwardMode.DECODE), backend
+            )
+        layer.indexer.assert_called_once()
+        self.assertEqual(use_stream.call_args_list, [call(kv), call(compressor)])
+
+    def test_cpu_topk_uses_live_inputs_on_each_replay(self):
+        table = torch.full((2, 2), -1, dtype=torch.int32)
+        lengths = torch.zeros(2, dtype=torch.int32)
+        q = torch.zeros(2, 2, 128).to(FP8_DTYPE)
+        q[:, 0, 0] = 1
+        q[:, 1, 1] = 1
+        weights = torch.zeros(2, 2)
+        buffers = []
+        outs = []
+        for layer in range(2):
+            fused = torch.zeros(3, 64 * 132, dtype=torch.uint8)
+            keys = fused[:, : 64 * 128].view(FP8_DTYPE).view(3, 64, 128)
+            fused[:, 64 * 128 :].view(torch.float32).fill_(1)
+            keys[1, 6 + layer, 0] = 3
+            keys[1, 8 + layer, 1] = 4
+            keys[2, layer, 1] = 8
+            keys[2, 2 + layer, 0] = 9
+            buffers.append((fused, None))
+            outs.append(torch.full((2, 1), -99, dtype=torch.int32))
+        pool = Mock(get_host_index_k_buffers=Mock(side_effect=buffers.__getitem__))
+        graph = bcg.BreakableCUDAGraph()
+        recorder = Mock(
+            retain_for_replay=bcg._weak_ref_if_tensor,
+            register_eager_call=graph._break_fns.append,
+            end_current_segment=lambda: graph._segments.append(Mock()),
+        )
+        with bcg.use_breakable_capture_recorder(recorder):
+            meta = PagedIndexerMetadata(256, 64, table, lengths, True, cpu_decode=True)
+            for layer, out in enumerate(outs):
+                meta.cpu_indexer.write_topk(
+                    q,
+                    weights,
+                    pool,
+                    layer,
+                    2,
+                    out,
+                    fp8_dtype=FP8_DTYPE,
+                    preshuffle=False,
+                    weight_scale=1,
+                )
+        recorder.end_current_segment()
+        self.assertEqual(len(graph._break_fns), 3)  # Metadata and two CSA layers.
+        pool.get_host_index_k_buffers.assert_not_called()
+        self.assertTrue(all(out.eq(-99).all() for out in outs))
+
+        for pages, lens, head, query_dim, expected in (
+            ([[1, -1], [-1, -1]], [12, 0], 0, 0, [[6, -1], [7, -1]]),
+            ([[1, 2], [1, -1]], [66, 1], 1, 1, [[64, 0], [65, 0]]),
+            ([[2, -1], [1, -1]], [4, 12], 1, 0, [[2, 6], [3, 7]]),
+        ):
+            table.copy_(torch.tensor(pages))
+            lengths.copy_(torch.tensor(lens))
+            weights.zero_()
+            weights[:, head] = 1
+            q[:, head, :].zero_()
+            q[:, head, query_dim] = 1
+            with patch.object(bcg, "get_device_module", return_value=torch.cpu):
+                graph.replay()
+            self.assertEqual([out[:, 0].tolist() for out in outs], expected)
+
     @unittest.skipUnless(
         torch.cuda.is_available() or torch.xpu.is_available(),
-        "requires a mapped host allocation",
+        "requires accelerator graphs and a mapped host allocation",
     )
-    def test_gpu_store_is_visible_to_cpu_decode(self):
+    def test_decode_graph_replays_index_store_cpu_topk_and_gpu_consumer(self):
         device = "cuda" if torch.cuda.is_available() else "xpu"
+        device_module = torch.get_device_module(device)
         pool = DeepSeekV4IndexerPool(
             size=256,
             page_size=64,
@@ -312,31 +421,87 @@ class TestC4CPUIndexer(unittest.TestCase):
             offload_to_cpu=True,
         )
         self.assertTrue(all(buf.is_pinned() for buf in pool.host_buffers))
-        q = torch.ones(1, 1, 128, device=device).to(FP8_DTYPE)
-        w = torch.ones(1, 1, device=device)
-        table = torch.tensor([[2, 1]], dtype=torch.int32)
-        for layer, best in ((0, 5), (1, 17)):
-            locations = torch.tensor(
-                [2 * 64 + best, 64], dtype=torch.int64, device=device
-            )
-            keys = torch.ones(2, 128, device=device).to(FP8_DTYPE)
+        keys = torch.ones(2, 128, device=device).to(FP8_DTYPE)
+        scales = torch.ones(2, device=device)
+        q = torch.ones(2, 1, 128, device=device).to(FP8_DTYPE)
+        weights = torch.ones(2, 1, device=device)
+        locations = torch.tensor([[133, 64], [145, 64]], device=device)
+        table = torch.tensor([[2, 1], [1, 0]], dtype=torch.int32, device=device)
+        seq_lens = torch.tensor([260, 1], dtype=torch.int32, device=device)
+        outputs = torch.empty((2, 2, 2), dtype=torch.int32, device=device)
+        raw_indices = torch.empty_like(outputs[0])
+        core = SimpleNamespace(
+            positions=torch.arange(2, device=device),
+            c4_sparse_page_indices=raw_indices,
+            c4_sparse_raw_indices=None,
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, req_pool_indices=core.positions
+        )
+        backend = C4IndexerBackendMixin()
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_mapping=[DeepSeekV4LayerItem(4, i) for i in range(2)],
+            get_host_index_k_buffers=pool.get_host_buffers,
+        )
+        backend.hisparse_coordinator = SimpleNamespace(
+            raw_indices_buffer=raw_indices,
+            swap_in_selected_pages=lambda layer_id, top_k_result, **_: outputs[
+                layer_id
+            ].copy_(top_k_result),
+        )
+
+        def prepare(c4_indexer, **_):
             pool.set_index_k_scale_buffer(
-                layer, locations, keys, torch.ones(2, device=device)
+                c4_indexer.layer_id, locations[c4_indexer.layer_id], keys, scales
             )
-        for layer, best in ((0, 5), (1, 17)):
-            result = cpu_index_topk(
-                q,
-                w,
-                pool.get_host_buffers(layer),
-                table,
-                [65],
-                (1, 2),
-                page_size=64,
-                fp8_dtype=FP8_DTYPE,
-                preshuffle=aiter_can_use_preshuffle_paged_mqa(),
-                weight_scale=1,
+            return q.clone(), weights.clone()
+
+        backend._forward_prepare_normal = prepare
+
+        def step():
+            backend.forward_metadata = SimpleNamespace(
+                core_metadata=core,
+                indexer_metadata=PagedIndexerMetadata(
+                    256, 64, table.clone(), seq_lens // 4, True, cpu_decode=True
+                ),
             )
-            self.assertEqual(set(result[0].tolist()), {best, 64})
+            for layer in range(2):
+                indexer = SimpleNamespace(
+                    use_fp4_indexer=False, layer_id=layer, weight_scale=1
+                )
+                backend.forward_c4_indexer(q, q, indexer, batch)
+
+        with patch(
+            "sglang.srt.layers.attention.dsv4.indexer.get_global_indexer_capturer",
+            return_value=None,
+        ):
+            step()  # Warm the index store and verify eager execution.
+            eager = outputs.cpu().sort(dim=-1).values.tolist()
+            self.assertEqual(eager, [[[5, 64], [-1, -1]], [[17, 64], [-1, -1]]])
+            seq_lens.zero_()
+            device_module.synchronize()
+            graph = bcg.BreakableCUDAGraph()
+            with bcg.BreakableCUDAGraphCapture(
+                graph,
+                pool=device_module.graph_pool_handle(),
+                stream=device_module.Stream(),
+            ):
+                step()
+
+        # First replay grows beyond the dummy capture lengths. The next replay
+        # swaps physical pages, appends different keys, and activates a padded row.
+        seq_lens.copy_(torch.tensor([260, 1]))
+        graph.replay()
+        self.assertEqual(outputs.cpu().sort(dim=-1).values.tolist(), eager)
+        locations.copy_(torch.tensor([[73, 128], [76, 129]]))
+        scales.fill_(2)
+        table[0].copy_(torch.tensor([1, 2]))
+        seq_lens.copy_(torch.tensor([264, 4]))
+        graph.replay()
+        self.assertEqual(
+            outputs.cpu().sort(dim=-1).values.tolist(),
+            [[[9, 64], [-1, 0]], [[12, 65], [-1, 0]]],
+        )
 
 
 if __name__ == "__main__":
