@@ -19,6 +19,7 @@ No torch.compile.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from dataclasses import is_dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -158,7 +159,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             self.deduped_cuda_graph, hicache_graph_events=self._hicache_graph_events
         )
         size = shape_key.size
-        if self._shared_output_buffer is None:
+        # The decoder supplies shared logits storage. A model output dataclass
+        # can also hold per-token tensors, per-request tensors and host metadata,
+        # each with its own shape and lifetime.
+        structured_output = is_dataclass(warmup_out)
+        if not structured_output and self._shared_output_buffer is None:
             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
                 warmup_out
             )
@@ -167,6 +172,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             self._shared_output_buffer = self._alloc_full_buffer(
                 warmup_out, capacity_rows
             )
+        if self._debug_eager and not structured_output:
+            out_rows = self._output_rows(warmup_out, size)
+        del warmup_out
         buffer = self._shared_output_buffer
         with (
             self._hicache_graph_events.capture_scope()
@@ -181,12 +189,15 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             ),
         ):
             self._precarve.mint()
-            if self._debug_eager:
-                # The whole forward runs as one eager break that writes the
-                # output buffer.
-                # The warmup ran the same forward, so its output gives the
-                # captured rows.
-                out_rows = self._output_rows(warmup_out, size)
+            if structured_output:
+                # Keep the captured tensors at the addresses the final segment
+                # writes. An eager-only replay produces a fresh result each time.
+                @eager_on_graph(enable=self._debug_eager)
+                def publish_output() -> None:
+                    self._outputs[shape_key] = forward_fn()
+
+                publish_output()
+            elif self._debug_eager:
 
                 @eager_on_graph
                 def forward_into_buffer(output_buffer: Any) -> None:
@@ -198,9 +209,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 out_rows = self._output_rows(out, size)
                 self._copy_output_to_buffer(out, buffer, out_rows)
 
-        stored = self._slice_output(buffer, out_rows)
+        if not structured_output:
+            self._outputs[shape_key] = self._slice_output(buffer, out_rows)
         self._graphs[shape_key] = graph
-        self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
         self._capture_inputs[shape_key] = capture_inputs
 
