@@ -1670,6 +1670,7 @@ class DeepseekV4AttnBackend(
         return PagedIndexerMetadata(
             page_size=self.page_size,
             cpu_decode=cpu_decode,
+            cpu_write_locs=core_attn_metadata.c4_out_loc if cpu_decode else None,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
             page_table=page_table,
             compressed_seq_lens=c_seq_lens,

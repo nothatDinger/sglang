@@ -11,6 +11,7 @@ from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     _cpu_kernel,
+    _CPUIndexQuery,
     _dequantize_query,
     _key_views,
     _value_table,
@@ -238,6 +239,128 @@ class TestC4CPUIndexer(unittest.TestCase):
                 self.assertEqual(
                     set(result[0].tolist()), set(ref.topk(17).indices.tolist())
                 )
+                pending = _CPUIndexQuery(
+                    (q, scale_q),
+                    w if split else w * 0.125,
+                    (payload, scales),
+                    [length],
+                    (1, 17),
+                )
+                writer = Mock()
+                writer.query.return_value = False
+                overlapped = pending.topk(
+                    table,
+                    page_size=64,
+                    fp8_dtype=FP8_DTYPE,
+                    preshuffle=False,
+                    weight_scale=0.125,
+                    stable_lengths=[64],
+                    writes_done=writer,
+                )
+                writer.synchronize.assert_called_once()
+                torch.testing.assert_close(overlapped, result)
+
+    def test_scores_history_before_new_host_keys_are_visible(self):
+        # Page 1 is being written. It is a suffix of the first request and a
+        # shared prefix of the fourth. The second and third requests are stable.
+        table = torch.tensor(
+            [[2, 1, 3], [2, 3, -1], [2, -1, -1], [1, 2, -1], [-1] * 3],
+            dtype=torch.int32,
+        )
+        lengths = torch.tensor([130, 70, 64, 88, 0], dtype=torch.int32)
+        meta = PagedIndexerMetadata(
+            256,
+            64,
+            table,
+            lengths,
+            True,
+            cpu_decode=True,
+            cpu_write_locs=torch.tensor([67]),
+        )
+        self.assertEqual(meta.cpu_indexer.stable_lengths, [64, 70, 64, 0, 0])
+        fused = torch.zeros(4, 64 * 132, dtype=torch.uint8)
+        keys = fused[:, : 64 * 128].view(FP8_DTYPE).reshape(4, 64, 128)
+        fused[:, 64 * 128 :].view(torch.float32).fill_(1)
+        keys[2, 11, 0], keys[3, 2, 0] = 5, 7
+        q = torch.zeros(5, 1, 128).to(FP8_DTYPE)
+        weights = torch.ones(5, 1)
+        pending = _CPUIndexQuery(
+            q, weights, (fused, None), meta.cpu_indexer.lengths, (5, 1)
+        )
+        pending.query_ready = Mock()
+        pending.query_ready.synchronize.side_effect = lambda: q[..., 0].fill_(1)
+        history_pages = []
+        writer = Mock()
+        writer.query.return_value = False
+
+        def publish_key():
+            self.assertEqual(history_pages, [[2], [2, 3], [2]])
+            keys[1, 3, 0] = 20
+
+        writer.synchronize.side_effect = publish_key
+        native_score = _cpu_kernel().fp8_scores
+
+        def score(q, w, k, s, pages, length, values):
+            if not writer.synchronize.called:
+                visible = pages[: (length + 63) // 64].tolist()
+                self.assertNotIn(1, visible)
+                history_pages.append(visible)
+            return native_score(q, w, k, s, pages, length, values)
+
+        with patch(
+            "sglang.srt.layers.attention.dsv4.cpu_indexer._cpu_kernel",
+            return_value=SimpleNamespace(fp8_scores=score),
+        ):
+            result = pending.topk(
+                table,
+                page_size=64,
+                fp8_dtype=FP8_DTYPE,
+                preshuffle=False,
+                weight_scale=1,
+                stable_lengths=meta.cpu_indexer.stable_lengths,
+                writes_done=writer,
+            )
+        writer.synchronize.assert_called_once()
+        pending.query_ready.synchronize.assert_called_once()
+        self.assertEqual(result[:, 0].tolist(), [67, 66, 11, 3, -1])
+
+    def test_offloaded_pool_uses_host_storage_for_every_cache_view(self):
+        def allocate(shape, dtype, device):
+            self.assertEqual(device, "cuda")
+            host = torch.empty(shape, dtype=dtype, device="cpu")
+            return host, host.view_as(host)
+
+        for fp4, split in ((False, False), (True, False), (True, True)):
+            with (
+                self.subTest(fp4=fp4, split=split),
+                patch("sglang.srt.mem_cache.deepseek_v4_memory_pool._is_hip", split),
+                patch(
+                    "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
+                    side_effect=allocate,
+                ) as alloc,
+            ):
+                pool = DeepSeekV4IndexerPool(
+                    256,
+                    64,
+                    torch.uint8,
+                    128,
+                    2,
+                    "cuda",
+                    False,
+                    use_fp4_indexer=fp4,
+                    offload_to_cpu=True,
+                )
+                self.assertEqual(alloc.call_count, 4 if split else 2)
+                for layer in range(2):
+                    host, host_scales = pool.get_host_buffers(layer)
+                    if split:
+                        keys = pool.get_index_k_fp4_payload_buffer(layer)
+                        scales = pool.get_index_k_fp4_scale_buffer(layer)
+                        self.assertEqual(scales.data_ptr(), host_scales.data_ptr())
+                    else:
+                        keys = pool.get_index_k_with_scale_buffer(layer)
+                        self.assertIsNone(host_scales)
+                    self.assertEqual(keys.data_ptr(), host.data_ptr())
 
     def test_decode_swaps_logical_indices_for_the_local_csa_layer(self):
         table = torch.tensor([[2, 0], [1, -1]], dtype=torch.int32)
@@ -268,6 +391,14 @@ class TestC4CPUIndexer(unittest.TestCase):
             indexer_metadata=meta, core_metadata=core
         )
         backend._forward_prepare_normal = Mock(return_value=(q, torch.ones(2, 1, 1)))
+
+        def write_key(**_):
+            self.assertTrue(
+                backend._forward_prepare_normal.call_args.kwargs["skip_compressor"]
+            )
+            self.assertIsNotNone(meta.cpu_indexer.pending)
+
+        backend.forward_indexer_compressor = Mock(side_effect=write_key)
         coordinator = Mock(raw_indices_buffer=page_indices.clone())
         coordinator.swap_in_selected_pages.return_value = torch.tensor(
             [[5, 7], [12, 9]], dtype=torch.int32
@@ -276,7 +407,9 @@ class TestC4CPUIndexer(unittest.TestCase):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE, req_pool_indices=torch.tensor([13, 8])
         )
-        indexer = SimpleNamespace(use_fp4_indexer=False, layer_id=19, weight_scale=1.0)
+        indexer = SimpleNamespace(
+            use_fp4_indexer=False, layer_id=19, weight_scale=1.0, compressor=object()
+        )
 
         with (
             patch(
@@ -312,6 +445,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 )
                 keys[2, slot, 0] = 0
         pool.wait_layer_transfer.assert_called_with(19)
+        self.assertEqual(backend.forward_indexer_compressor.call_count, 2)
 
     def test_multistream_decode_joins_before_cpu_indexer(self):
         from sglang.srt.models.deepseek_v4 import MQALayer
@@ -345,6 +479,7 @@ class TestC4CPUIndexer(unittest.TestCase):
     def test_cpu_topk_uses_live_inputs_on_each_replay(self):
         table = torch.full((2, 2), -1, dtype=torch.int32)
         lengths = torch.zeros(2, dtype=torch.int32)
+        write_locs = torch.zeros(1, dtype=torch.int64)
         q = torch.zeros(2, 2, 128).to(FP8_DTYPE)
         q[:, 0, 0] = 1
         q[:, 1, 1] = 1
@@ -369,37 +504,45 @@ class TestC4CPUIndexer(unittest.TestCase):
             end_current_segment=lambda: graph._segments.append(Mock()),
         )
         with bcg.use_breakable_capture_recorder(recorder):
-            meta = PagedIndexerMetadata(256, 64, table, lengths, True, cpu_decode=True)
+            meta = PagedIndexerMetadata(
+                256,
+                64,
+                table,
+                lengths,
+                True,
+                cpu_decode=True,
+                cpu_write_locs=write_locs,
+            )
             for layer, out in enumerate(outs):
+                meta.cpu_indexer.stage_query(q, weights, pool, layer, 2, out.shape)
                 meta.cpu_indexer.write_topk(
-                    q,
-                    weights,
-                    pool,
-                    layer,
-                    2,
                     out,
                     fp8_dtype=FP8_DTYPE,
                     preshuffle=False,
                     weight_scale=1,
                 )
         recorder.end_current_segment()
-        self.assertEqual(len(graph._break_fns), 3)  # Metadata and two CSA layers.
+        self.assertEqual(
+            len(graph._break_fns), 5
+        )  # Metadata and two breaks per CSA layer.
         pool.get_host_index_k_buffers.assert_not_called()
         self.assertTrue(all(out.eq(-99).all() for out in outs))
 
-        for pages, lens, head, query_dim, expected in (
-            ([[1, -1], [-1, -1]], [12, 0], 0, 0, [[6, -1], [7, -1]]),
-            ([[1, 2], [1, -1]], [66, 1], 1, 1, [[64, 0], [65, 0]]),
-            ([[2, -1], [1, -1]], [4, 12], 1, 0, [[2, 6], [3, 7]]),
+        for pages, lens, write, stable, head, query_dim, expected in (
+            ([[1, -1], [-1, -1]], [12, 0], 0, [12, 0], 0, 0, [[6, -1], [7, -1]]),
+            ([[1, 2], [1, -1]], [66, 1], 129, [64, 1], 1, 1, [[64, 0], [65, 0]]),
+            ([[2, -1], [1, -1]], [4, 12], 75, [4, 0], 1, 0, [[2, 6], [3, 7]]),
         ):
             table.copy_(torch.tensor(pages))
             lengths.copy_(torch.tensor(lens))
+            write_locs.fill_(write)
             weights.zero_()
             weights[:, head] = 1
             q[:, head, :].zero_()
             q[:, head, query_dim] = 1
             with patch.object(bcg, "get_device_module", return_value=torch.cpu):
                 graph.replay()
+            self.assertEqual(meta.cpu_indexer.stable_lengths, stable)
             self.assertEqual([out[:, 0].tolist() for out in outs], expected)
 
     @unittest.skipUnless(
@@ -409,6 +552,7 @@ class TestC4CPUIndexer(unittest.TestCase):
     def test_decode_graph_replays_index_store_cpu_topk_and_gpu_consumer(self):
         device = "cuda" if torch.cuda.is_available() else "xpu"
         device_module = torch.get_device_module(device)
+        before_pool = device_module.memory_allocated()
         pool = DeepSeekV4IndexerPool(
             size=256,
             page_size=64,
@@ -420,13 +564,36 @@ class TestC4CPUIndexer(unittest.TestCase):
             use_fp4_indexer=False,
             offload_to_cpu=True,
         )
-        self.assertTrue(all(buf.is_pinned() for buf in pool.host_buffers))
+        self.assertEqual(device_module.memory_allocated(), before_pool)
+        self.assertTrue(
+            all(
+                buf.device.type == "cpu" and buf.is_pinned()
+                for buf in pool.host_buffers
+            )
+        )
         keys = torch.ones(2, 128, device=device).to(FP8_DTYPE)
         scales = torch.ones(2, device=device)
-        q = torch.ones(2, 1, 128, device=device).to(FP8_DTYPE)
-        weights = torch.ones(2, 1, device=device)
-        locations = torch.tensor([[133, 64], [145, 64]], device=device)
-        table = torch.tensor([[2, 1], [1, 0]], dtype=torch.int32, device=device)
+        q = torch.zeros(2, 2, 128, device=device)
+        q[:, :, 0] = 1
+        weights = torch.zeros(2, 2, device=device)
+        weights[:, 0] = 1
+        second_head_key = torch.zeros(1, 128, device=device)
+        second_head_key[:, 1] = 4
+        for layer, slots in enumerate(([133, 73], [145, 76])):
+            pool.set_index_k_scale_buffer(
+                layer,
+                torch.tensor(slots, device=device),
+                keys,
+                torch.tensor([1.0, 2.0], device=device),
+            )
+            pool.set_index_k_scale_buffer(
+                layer,
+                torch.tensor([64 + 13 + layer], device=device),
+                second_head_key.to(FP8_DTYPE),
+                scales[:1],
+            )
+        locations = torch.tensor([64, 0], device=device)
+        table = torch.tensor([[2, 1], [3, 0]], dtype=torch.int32, device=device)
         seq_lens = torch.tensor([260, 1], dtype=torch.int32, device=device)
         outputs = torch.empty((2, 2, 2), dtype=torch.int32, device=device)
         raw_indices = torch.empty_like(outputs[0])
@@ -450,24 +617,34 @@ class TestC4CPUIndexer(unittest.TestCase):
             ].copy_(top_k_result),
         )
 
-        def prepare(c4_indexer, **_):
-            pool.set_index_k_scale_buffer(
-                c4_indexer.layer_id, locations[c4_indexer.layer_id], keys, scales
-            )
-            return q.clone(), weights.clone()
+        def prepare(skip_compressor, **_):
+            self.assertTrue(skip_compressor)
+            return q.to(FP8_DTYPE), weights.clone()
 
         backend._forward_prepare_normal = prepare
+        backend.forward_indexer_compressor = lambda layer_id, **_: (
+            pool.set_index_k_scale_buffer(layer_id, locations, keys, scales)
+        )
 
         def step():
             backend.forward_metadata = SimpleNamespace(
                 core_metadata=core,
                 indexer_metadata=PagedIndexerMetadata(
-                    256, 64, table.clone(), seq_lens // 4, True, cpu_decode=True
+                    256,
+                    64,
+                    table.clone(),
+                    seq_lens // 4,
+                    True,
+                    cpu_decode=True,
+                    cpu_write_locs=locations,
                 ),
             )
             for layer in range(2):
                 indexer = SimpleNamespace(
-                    use_fp4_indexer=False, layer_id=layer, weight_scale=1
+                    use_fp4_indexer=False,
+                    layer_id=layer,
+                    weight_scale=1,
+                    compressor=object(),
                 )
                 backend.forward_c4_indexer(q, q, indexer, batch)
 
@@ -493,14 +670,24 @@ class TestC4CPUIndexer(unittest.TestCase):
         seq_lens.copy_(torch.tensor([260, 1]))
         graph.replay()
         self.assertEqual(outputs.cpu().sort(dim=-1).values.tolist(), eager)
-        locations.copy_(torch.tensor([[73, 128], [76, 129]]))
-        scales.fill_(2)
+        locations.copy_(torch.tensor([129, 192]))
+        scales.fill_(3)
         table[0].copy_(torch.tensor([1, 2]))
         seq_lens.copy_(torch.tensor([264, 4]))
         graph.replay()
         self.assertEqual(
             outputs.cpu().sort(dim=-1).values.tolist(),
-            [[[9, 64], [-1, 0]], [[12, 65], [-1, 0]]],
+            [[[9, 65], [-1, 0]], [[12, 65], [-1, 0]]],
+        )
+        # Only Q and the head weights change on this replay.
+        q[:, 1, 0] = 0
+        q[:, 1, 1] = 1
+        weights[:, 0] = 0
+        weights[:, 1] = 1
+        graph.replay()
+        self.assertEqual(
+            outputs.cpu().sort(dim=-1).values.tolist(),
+            [[[13, 65], [-1, 0]], [[14, 65], [-1, 0]]],
         )
 
 

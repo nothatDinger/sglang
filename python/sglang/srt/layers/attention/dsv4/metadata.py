@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from dataclasses import dataclass, field, fields
+from dataclasses import InitVar, dataclass, field, fields
 from typing import Any, Iterator, List, Optional
 
 import torch
@@ -195,6 +195,7 @@ class PagedIndexerMetadata:
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
     cpu_decode: bool = False
+    cpu_write_locs: InitVar[Optional[torch.Tensor]] = None
     cpu_indexer: Optional[CPUDecodeIndexer] = field(
         init=False, repr=False, default=None
     )
@@ -216,10 +217,12 @@ class PagedIndexerMetadata:
         init=False, repr=False, default=None
     )
 
-    def __post_init__(self):
+    def __post_init__(self, cpu_write_locs):
         if self.cpu_decode:
             self.cpu_indexer = CPUDecodeIndexer(self.compressed_page_size)
-            self.cpu_indexer.prepare(self.page_table, self.compressed_seq_lens)
+            self.cpu_indexer.prepare(
+                self.page_table, self.compressed_seq_lens, cpu_write_locs
+            )
             self.deep_gemm_metadata = None
             self.topk_metadata = torch.empty(0, device="cpu")
             return

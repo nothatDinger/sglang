@@ -2010,8 +2010,7 @@ class MQALayer(MqaAttentionBase):
         if run_indexer_on_side_stream:
             current_stream.wait_stream(stream_indexer)
         elif self.indexer is not None:
-            # CPU TopK ends the segment on the capture stream. The indexer can
-            # still fork its Q and weight projections and joins them before TopK.
+            # Hand off the indexer's Q on the capture stream before its key writer.
             self.indexer(
                 x=x,
                 q_lora=q_lora,
@@ -2206,8 +2205,15 @@ class MQALayer(MqaAttentionBase):
 
         current_stream = torch.cuda.current_stream()
         stream_compressor = self.alt_streams[0]
+        cpu_indexer = (
+            self.indexer is not None
+            and forward_batch.forward_mode.is_decode()
+            and attn_backend.forward_metadata.indexer_metadata.cpu_decode
+        )
         stream_indexer_compressor = (
-            self.alt_streams[1] if len(self.alt_streams) > 1 else None
+            self.alt_streams[1]
+            if len(self.alt_streams) > 1 and not cpu_indexer
+            else None
         )
 
         if self.compressor is not None:
@@ -2303,7 +2309,7 @@ class MQALayer(MqaAttentionBase):
                 q_lora=q_lora,
                 forward_batch=forward_batch,
                 attn_backend=attn_backend,
-                skip_compressor=True,
+                skip_compressor=not cpu_indexer,
             )
         elif self.compressor is not None:
             current_stream.wait_stream(stream_compressor)

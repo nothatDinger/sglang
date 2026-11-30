@@ -622,11 +622,13 @@ class DeepSeekV4IndexerPool(KVCache):
                 return torch.zeros(shape, dtype=torch.uint8, device=self.device)
             from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
 
-            host, view = alloc_mapped_host_buffer(shape, torch.uint8, self.device)
+            host, device_view = alloc_mapped_host_buffer(
+                shape, torch.uint8, self.device
+            )
             self.host_buffers.append(host)
-            # Prefill and incremental compressor stores use the original packed
-            # layout directly in host memory, including on the compression stream.
-            return view
+            # Each prefill and decode kernel addresses the same host allocation.
+            # Only the pinned CPU tensor owns the cache bytes.
+            return device_view
 
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (

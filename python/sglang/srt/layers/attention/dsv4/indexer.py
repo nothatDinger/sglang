@@ -547,6 +547,7 @@ class C4IndexerBackendMixin:
         forward_batch: ForwardBatch,
         alt_streams: Optional[List[torch.cuda.Stream]] = None,
         q_lora_ready: Optional[torch.cuda.Event] = None,
+        skip_compressor: bool = False,
     ) -> Tuple[IndexerQuery, torch.Tensor]:
         if TYPE_CHECKING:
             assert isinstance(self, CompressorBackendMixin)
@@ -560,12 +561,13 @@ class C4IndexerBackendMixin:
         stream_q.wait_stream(current_stream)
         stream_weights.wait_stream(current_stream)
 
-        self.forward_indexer_compressor(
-            x=x,
-            forward_batch=forward_batch,
-            layer_id=c4_indexer.layer_id,
-            compressor=c4_indexer.compressor,
-        )
+        if not skip_compressor:
+            self.forward_indexer_compressor(
+                x=x,
+                forward_batch=forward_batch,
+                layer_id=c4_indexer.layer_id,
+                compressor=c4_indexer.compressor,
+            )
 
         # The weight projection is small and fast; compute it on its own
         # stream, then have the Q stream wait on it before launching the big
@@ -806,6 +808,9 @@ class C4IndexerBackendMixin:
         core_metadata = metadata.core_metadata
 
         assert isinstance(indexer_metadata, PagedIndexerMetadata)
+        cpu_indexer = indexer_metadata.cpu_indexer
+        # The offloaded writer belongs in the segment after the query handoff.
+        skip_prepare_compressor = skip_compressor or cpu_indexer is not None
         use_aiter_fp4 = c4_indexer.use_fp4_indexer and is_hip()
 
         positions = core_metadata.positions
@@ -831,6 +836,7 @@ class C4IndexerBackendMixin:
                 forward_batch=forward_batch,
                 alt_streams=alt_streams,
                 q_lora_ready=q_lora_ready,
+                skip_compressor=skip_prepare_compressor,
             )
         else:
             assert q_lora_ready is None
@@ -840,7 +846,7 @@ class C4IndexerBackendMixin:
                 c4_indexer=c4_indexer,
                 positions=positions,
                 forward_batch=forward_batch,
-                skip_compressor=skip_compressor,
+                skip_compressor=skip_prepare_compressor,
                 q_lora_quant=q_lora_quant,
             )
 
@@ -868,19 +874,32 @@ class C4IndexerBackendMixin:
                 : c4_sparse_page_indices.size(0)
             ]
 
-        if indexer_metadata.cpu_indexer is not None:
+        if cpu_indexer is not None:
             assert hisparse_decode and raw_indices is not None
-            indexer_metadata.cpu_indexer.write_topk(
+            cpu_indexer.stage_query(
                 q_indexer,
                 weights,
                 token_to_kv_pool,
                 c4_indexer.layer_id,
                 forward_batch.req_pool_indices.numel(),
+                raw_indices.shape,
+            )
+            if not skip_compressor:
+                self.forward_indexer_compressor(
+                    x=x,
+                    forward_batch=forward_batch,
+                    layer_id=c4_indexer.layer_id,
+                    compressor=c4_indexer.compressor,
+                )
+            cpu_indexer.write_topk(
                 raw_indices,
                 fp8_dtype=FP8_DTYPE,
                 preshuffle=aiter_can_use_preshuffle_paged_mqa(),
                 weight_scale=c4_indexer.weight_scale,
             )
+            # Keep the graph pool's Q and weights live across the writer segment
+            # until the CPU has consumed their copies from the transfer stream.
+            del q_indexer, weights
         else:
             self._score_c4_indexer_on_device(
                 c4_indexer,

@@ -44,9 +44,11 @@ Prefill GPU  ──RDMA──▶  Decode Host Pool (CPU pinned memory)
                      swap-in kernel (on-demand top-k)
 ```
 
-For DeepSeek V4, the prefill instance sends C4 KV to the decode host pool and C128 KV to the decode GPU. On DeepSeek-V4-Flash with CUDA, ROCm, or Intel XPU, each CSA layer also receives its index keys and scales in pinned host memory. Budget 132 host bytes per compressed token per CSA layer for FP8 index keys, or 68 bytes for FP4.
+For DeepSeek V4, the prefill instance sends C4 KV to the decode host pool and C128 KV to the decode GPU. On DeepSeek-V4-Flash with CUDA, ROCm, or Intel XPU, each CSA layer's index key cache and scales live entirely in pinned host memory. The GPU compressor writes directly to that allocation through a non-owning device mapping. Budget 132 host bytes per compressed token per CSA layer for FP8 index keys, or 68 bytes for FP4.
 
-With `--enable-hisparse`, DeepSeek-V4-Flash uses breakable CUDA Graphs for decode by default on these platforms. Each replay refreshes the CPU page table and sequence lengths. At each CSA layer, the CPU scores the paged index keys against the current queries, applies ReLU, weights and sums the heads, and selects the top-k compressed token positions. The next GPU graph segment uses these positions for HiSparse swap-in and attention.
+With `--enable-hisparse`, DeepSeek-V4-Flash uses breakable CUDA Graphs for decode by default on these platforms. At each CSA layer, a copy stream transfers the query and weights to the CPU as soon as they are ready. The GPU can append new compressed keys while the CPU scores the stable history. Each replay uses the current page table and physical write destinations to identify pages that may change, including pages shared between requests.
+
+The CPU waits for the writer before scoring any affected page. It applies ReLU and the head weights to the inner products and selects the final top-k across the full sequence. The next GPU graph segment uses these positions for HiSparse swap-in and attention.
 
 Use `--disable-decode-cuda-graph` to run decode eagerly. Intel XPU also uses eager decode when you enable both `--enable-memory-saver` and `SGLANG_MEMORY_SAVER_CUDA_GRAPH=1`.
 

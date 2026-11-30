@@ -1128,6 +1128,7 @@ class DeepseekV4HipRadixBackend(
         return PagedIndexerMetadata(
             page_size=self.page_size,
             cpu_decode=cpu_decode,
+            cpu_write_locs=core_attn_metadata.c4_out_loc if cpu_decode else None,
             compressed_page_size=self.token_to_kv_pool.get_index_k_page_size(
                 compress_ratio
             ),
