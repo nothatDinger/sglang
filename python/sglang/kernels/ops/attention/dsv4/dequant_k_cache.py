@@ -8,7 +8,9 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_hip_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
@@ -24,6 +26,44 @@ NUM_SCALE_TILES = DIM_NOPE // TILE_SIZE  # 7
 NOPE_ROPE_BYTES = DIM_NOPE + DIM_ROPE * 2  # 576
 PADDED_SCALE_PER_TOKEN = NUM_SCALE_TILES + 1  # 8
 
+_GATHER_SLOT_IN_POOL = Invariant(
+    "dsv4.kv_gather_slot_in_pool", Bucket.FATAL_UNCONTAINABLE, IsTrue()
+)
+
+
+def _check_v4_gather(
+    cache_u8: torch.Tensor,
+    slots: torch.Tensor,
+    page_size: int,
+    out: Optional[torch.Tensor],
+    out_dtype: torch.dtype,
+    extra_rows: int = 0,
+) -> None:
+    assert cache_u8.ndim == 2 and cache_u8.is_contiguous()
+    assert slots.ndim == 1 and slots.dtype in (torch.int32, torch.int64)
+    assert slots.device == cache_u8.device
+    num_pages, bytes_per_page = cache_u8.shape
+    assert (
+        page_size > 0 and bytes_per_page >= page_size * KVLayout.V4.bytes_per_token
+    ), f"V4 KV page has {bytes_per_page} bytes for {page_size} tokens"
+    if out is not None:
+        width = DIM_NOPE + DIM_ROPE
+        assert out.shape == (slots.numel() + extra_rows, 1, width)
+        assert out.device == cache_u8.device and out.dtype == out_dtype
+        assert out.stride(-1) == 1 and (out.size(0) <= 1 or out.stride(0) >= width), (
+            f"V4 KV gather needs contiguous {width}-element rows, got strides {out.stride()}"
+        )
+
+    if resolve_level() >= InvariantCheckLevel.WARN:
+        capacity = num_pages * page_size
+        loc = slots.to(torch.int64)
+        expect(
+            _GATHER_SLOT_IN_POOL,
+            (loc >= 0) & (loc < capacity),
+            msg=f"physical KV token slots must be in [0, {capacity}) for "
+            f"{num_pages} pages of {page_size} tokens ({bytes_per_page} bytes/page)",
+        )
+
 
 def dequantize_k_cache_paged_dsv4(
     quant_k_cache: torch.Tensor,
@@ -36,7 +76,8 @@ def dequantize_k_cache_paged_dsv4(
 
     Args:
         quant_k_cache: (num_pages, bytes_per_page_padded) uint8.
-        page_table_1_flattened: (num_tokens,) int — token IDs into the cache.
+        page_table_1_flattened: (num_tokens,) physical token slots in
+            [0, num_pages * page_size). Slot s is in page s // page_size.
         page_size: number of tokens per page.
         out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) bf16 destination.
             May be a slice of a larger workspace; the kernel uses out.stride(0)
@@ -51,12 +92,12 @@ def dequantize_k_cache_paged_dsv4(
         return dequantize_k_cache_paged_v41(
             quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
         )
-    assert quant_k_cache.is_contiguous()
-    assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
-
     # The buffer's dtype is whatever the pool exposes (often bf16); the
     # underlying storage is uint8. Reinterpret to byte-space first.
     quant_k_cache_u8 = quant_k_cache.view(torch.uint8)
+    _check_v4_gather(
+        quant_k_cache_u8, page_table_1_flattened, page_size, out, torch.bfloat16
+    )
     num_tokens = page_table_1_flattened.shape[0]
     bytes_per_page = quant_k_cache_u8.shape[-1]
     s_offset_bytes = page_size * NOPE_ROPE_BYTES
@@ -72,9 +113,8 @@ def dequantize_k_cache_paged_dsv4(
             dtype=torch.bfloat16,
             device=quant_k_cache.device,
         )
-    else:
-        assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
-        assert out.dtype == torch.bfloat16
+    if num_tokens == 0:
+        return out
 
     tokens_per_prog = 4
     _dequantize_k_cache_paged_kernel[(triton.cdiv(num_tokens, tokens_per_prog),)](
@@ -82,7 +122,7 @@ def dequantize_k_cache_paged_dsv4(
         buf_fp8,
         buf_bf16,
         buf_uint8,
-        page_table_1_flattened,
+        page_table_1_flattened.contiguous(),
         out.stride(0),
         num_tokens,
         BYTES_PER_PAGE=bytes_per_page,
@@ -191,11 +231,12 @@ def gather_dequant_requant_fp8_paged_dsv4(
     ``extra_rows`` appends zero rows for kernels that map masked sparse indices
     to a valid zero landing pad.
     """
-    assert quant_k_cache.is_contiguous()
-    assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
     assert extra_rows >= 0
 
     quant_k_cache_u8 = quant_k_cache.view(torch.uint8)
+    _check_v4_gather(
+        quant_k_cache_u8, page_table_1_flattened, page_size, out, fp8_dtype, extra_rows
+    )
     num_tokens = page_table_1_flattened.shape[0]
     total_rows = num_tokens + extra_rows
     bytes_per_page = quant_k_cache_u8.shape[-1]
@@ -211,11 +252,8 @@ def gather_dequant_requant_fp8_paged_dsv4(
             dtype=fp8_dtype,
             device=quant_k_cache.device,
         )
-    else:
-        assert out.shape == (total_rows, 1, DIM_NOPE + DIM_ROPE)
-        assert out.dtype == fp8_dtype
-        if extra_rows:
-            out[num_tokens:].zero_()
+    elif extra_rows:
+        out[num_tokens:].zero_()
 
     if num_tokens == 0:
         return out
@@ -225,7 +263,7 @@ def gather_dequant_requant_fp8_paged_dsv4(
         buf_fp8,
         buf_bf16,
         buf_uint8,
-        page_table_1_flattened,
+        page_table_1_flattened.contiguous(),
         out.stride(0),
         BYTES_PER_PAGE=bytes_per_page,
         PAGE_SIZE=page_size,
@@ -475,7 +513,7 @@ def _gather_dequant_requant_fp8_paged_kernel(
     PADDED_SCALE_PER_TOKEN: tl.constexpr,
     S_OFFSET_BYTES: tl.constexpr,
 ):
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     loc = tl.load(page_table_ptr + token_id).to(tl.int64)
     page_idx = loc // PAGE_SIZE
     in_page = loc % PAGE_SIZE

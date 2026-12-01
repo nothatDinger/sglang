@@ -3232,6 +3232,11 @@ class DeepseekV4AttnBackend(
             total_swa=total_swa,
             request_window_layout=request_layout,
             query_lens_cpu=query_lens_cpu,
+            translate_c4_slots=getattr(
+                getattr(self.token_to_kv_pool, "c4_kv_pool", None),
+                "translate_loc_to_hisparse_device",
+                None,
+            ),
         )
 
     @staticmethod

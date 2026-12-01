@@ -34,7 +34,7 @@ compressed branch becomes a no-op) and any ``compress_ratio >= 1``.
 
 import os
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import torch
 
@@ -130,7 +130,7 @@ class SparsePrefillKVBuffer:
 class CompressedGather:
     """Positional layout of one compressed cache inside the workspace."""
 
-    flat_token_ids: torch.Tensor  # (total gathered rows,) int32
+    flat_token_ids: torch.Tensor  # Physical KV pool slots, (total gathered rows,) int32
     compressed_base: torch.Tensor  # (num_reqs,) int32
     swa_base: torch.Tensor  # (num_reqs,) int32
     # Tail stays at the -1 sentinel because the valid prefix length is
@@ -195,6 +195,8 @@ class SparsePrefillChunkCache:
     # CP can leave a request with no query rows on this rank. Such requests
     # have no representative page-table row and must not be gathered.
     query_lens_cpu: Optional[list[int]] = None
+    # HiSparse C4 writes its compressed attention KV into a separate device pool.
+    translate_c4_slots: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
 
     @classmethod
     def build(
@@ -214,6 +216,7 @@ class SparsePrefillChunkCache:
         request_window_layout=None,
         seq_lens_cpu: Optional[list[int]] = None,
         query_lens_cpu: Optional[list[int]] = None,
+        translate_c4_slots: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     ) -> "SparsePrefillChunkCache":
         """``query_lens`` / ``query_pos``: the rows this forward runs (the extend, or
         a CP rank's interleaved share of it); the SWA gather spans the whole extend."""
@@ -251,6 +254,7 @@ class SparsePrefillChunkCache:
             num_reqs=num_reqs,
             seq_lens_cpu=seq_lens_cpu,
             query_lens_cpu=query_lens_cpu,
+            translate_c4_slots=translate_c4_slots,
             num_qo_tokens=num_qo_tokens,
             max_seq_len=max_seq_len,
             swa_window_size=swa_window_size,
@@ -464,6 +468,10 @@ class SparsePrefillChunkCache:
         pages = page_table[first_q_per_req[request_ids], positions // c_page_size]
         flat_ids = (pages * c_page_size + positions % c_page_size).to(torch.int32)
         flat_ids.clamp_min_(0)
+        if compress_ratio == 4 and self.translate_c4_slots is not None:
+            # The full page table yields logical C4 slots. Gather the same
+            # physical rows the compressor wrote, once per prefill chunk.
+            flat_ids = self.translate_c4_slots(flat_ids)
 
         gather = CompressedGather(
             flat_token_ids=flat_ids,
