@@ -45,15 +45,24 @@ register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 class TestC4CPUIndexer(unittest.TestCase):
     def test_graph_resolution_for_hisparse_flash(self):
         arch = "DeepseekV4ForCausalLM"
-        for device, hisparse, hidden_size, pause_graph, requested, expected in (
-            ("cuda", True, 4096, False, Backend.FULL, Backend.BREAKABLE),
-            ("cuda", True, 4096, True, Backend.FULL, Backend.BREAKABLE),
-            ("cuda", True, 4096, False, Backend.BREAKABLE, Backend.BREAKABLE),
-            ("cuda", True, 4096, False, Backend.DISABLED, Backend.DISABLED),
-            ("cuda", False, 4096, False, Backend.FULL, Backend.FULL),
-            ("cuda", True, 7168, False, Backend.FULL, Backend.FULL),
-            ("xpu", True, 4096, False, Backend.FULL, Backend.BREAKABLE),
-            ("xpu", True, 4096, True, Backend.FULL, Backend.DISABLED),
+        for (
+            device,
+            hisparse,
+            hidden_size,
+            pause_graph,
+            disable_offload,
+            requested,
+            expected,
+        ) in (
+            ("cuda", True, 4096, False, False, Backend.FULL, Backend.BREAKABLE),
+            ("cuda", True, 4096, True, False, Backend.FULL, Backend.BREAKABLE),
+            ("cuda", True, 4096, False, False, Backend.BREAKABLE, Backend.BREAKABLE),
+            ("cuda", True, 4096, False, False, Backend.DISABLED, Backend.DISABLED),
+            ("cuda", True, 4096, False, True, Backend.FULL, Backend.FULL),
+            ("cuda", False, 4096, False, False, Backend.FULL, Backend.FULL),
+            ("cuda", True, 7168, False, False, Backend.FULL, Backend.FULL),
+            ("xpu", True, 4096, False, False, Backend.FULL, Backend.BREAKABLE),
+            ("xpu", True, 4096, True, False, Backend.FULL, Backend.DISABLED),
         ):
             hf = SimpleNamespace(
                 architectures=[arch], model_type="deepseek_v4", hidden_size=hidden_size
@@ -81,8 +90,10 @@ class TestC4CPUIndexer(unittest.TestCase):
                     hisparse=hisparse,
                     hidden_size=hidden_size,
                     pause_graph=pause_graph,
+                    disable_offload=disable_offload,
                     requested=requested,
                 ),
+                envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(disable_offload),
                 envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(False),
                 envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.override(pause_graph),
             ):
@@ -93,7 +104,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 self.assertEqual(
                     resolved.prefill.backend,
                     Backend.DISABLED
-                    if hisparse and hidden_size == 4096
+                    if hisparse and hidden_size == 4096 and not disable_offload
                     else Backend.BREAKABLE,
                 )
                 self.assertEqual(resolved.prefill.bs, [512])
@@ -104,17 +115,20 @@ class TestC4CPUIndexer(unittest.TestCase):
             model_type="deepseek_v4",
             hidden_size=4096,
         )
-        self.assertTrue(supports_dsv4_indexer_offload(config, "cuda:1"))
-        self.assertTrue(supports_dsv4_indexer_offload(config, "xpu"))
-        self.assertFalse(supports_dsv4_indexer_offload(config, "npu"))
-        self.assertFalse(
-            supports_dsv4_indexer_offload(dict(config, hidden_size=7168), "cuda")
-        )
-        self.assertFalse(
-            supports_dsv4_indexer_offload(
-                dict(config, model_type="deepseek_v41"), "cuda"
+        with envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(False):
+            self.assertTrue(supports_dsv4_indexer_offload(config, "cuda:1"))
+            self.assertTrue(supports_dsv4_indexer_offload(config, "xpu"))
+            self.assertFalse(supports_dsv4_indexer_offload(config, "npu"))
+            self.assertFalse(
+                supports_dsv4_indexer_offload(dict(config, hidden_size=7168), "cuda")
             )
-        )
+            self.assertFalse(
+                supports_dsv4_indexer_offload(
+                    dict(config, model_type="deepseek_v41"), "cuda"
+                )
+            )
+        with envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(True):
+            self.assertFalse(supports_dsv4_indexer_offload(config, "cuda:1"))
 
     def test_fp8_paged_scores_and_topk(self):
         torch.manual_seed(37)

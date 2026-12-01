@@ -1989,13 +1989,12 @@ class TestSWAPoolFloor(CustomTestCase):
                 hisparse_config=f'{{"host_to_device_ratio": {ratio}}}',
             )
             with self.subTest(ratio=ratio), envs.SGLANG_DSV4_KV_LAYOUT.override("v4"):
-                offload = DSV4PoolConfigurator(runner)
-                # Hold geometry and HiSparse settings fixed for the resident control.
-                with patch(
-                    "sglang.srt.model_executor.pool_configurator.supports_dsv4_indexer_offload",
-                    return_value=False,
-                ):
+                with envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(False):
+                    offload = DSV4PoolConfigurator(runner)
+                with envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(True):
                     resident = DSV4PoolConfigurator(runner)
+                self.assertEqual(offload.indexer_bytes_per_token, 0)
+                self.assertEqual(resident.indexer_bytes_per_token, 132)
                 self.assertEqual(
                     offload._compressed_bytes_per_full_token(4), 585 / (4 * ratio)
                 )
@@ -2011,8 +2010,11 @@ class TestSWAPoolFloor(CustomTestCase):
                 self.assertGreater(
                     after.c4_max_total_num_tokens, before.c4_max_total_num_tokens
                 )
-                fixed = offload.calculate_pool_sizes_from_max_tokens(32768, 256)
-                self.assertEqual(fixed.c4_max_total_num_tokens, 32768 // (4 * ratio))
+                for planner in (resident, offload):
+                    fixed = planner.calculate_pool_sizes_from_max_tokens(32768, 256)
+                    self.assertEqual(
+                        fixed.c4_max_total_num_tokens, 32768 // (4 * ratio)
+                    )
 
     def _dspark_replay_planner(self, *, draft_ring):
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator

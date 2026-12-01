@@ -1399,8 +1399,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         else:
             self.c4_shrink_factor = 1
         assert self.c4_shrink_factor >= 1
-        if self.c4_shrink_factor > 1:
-            logger.info(f"HiSparse c4 host-to-device ratio = {self.c4_shrink_factor}")
+        if enable_hisparse:
+            logger.info(
+                "HiSparse c4 host-to-device ratio = %s (attention KV), "
+                "c4_index_hbm_bytes_per_logical_slot=%d",
+                self.c4_shrink_factor,
+                self.indexer_bytes_per_token,
+            )
 
         # Ratio 1 keeps no compress state, so it has no ring.
         self.ring_sizes = {

@@ -54,7 +54,9 @@ The final prefill chunk releases the request's device pages after GPU scoring an
 
 With index offload, `host_to_device_ratio` sizes the GPU pool for C4 attention KV. For example, 32,768 full-token slots give each CSA layer 8,192 logical index slots on the host. A ratio of 2 gives the GPU 4,096 attention KV slots, while a ratio of 4 gives it 2,048. These counts exclude reserved pages. Automatic KV sizing uses the HBM saved by index offload to increase KV capacity up to any configured token limit.
 
-With `--enable-hisparse`, DeepSeek-V4-Flash uses breakable CUDA Graphs for decode by default on these platforms. At each CSA layer, a copy stream transfers the query and weights to the CPU as soon as they are ready. The GPU can append new compressed keys while the CPU scores the stable history. Each replay uses the current page table and physical write destinations to identify pages that may change, including pages shared between requests.
+To measure that capacity gain, run both servers with the same `--enable-hisparse`, `--hisparse-config`, and memory budget. Set `SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=1` before starting the GPU-resident baseline. It budgets the full logical index in device memory and scores decode queries on the GPU. Set the variable to `0` (the default) for the offloaded run. Check `c4_index_hbm_bytes_per_logical_slot` in the startup log, then compare the final `full` and `c4` counts in `DSV4 pool sizes`.
+
+With index offload enabled, DeepSeek-V4-Flash uses breakable CUDA Graphs for decode by default on these platforms. At each CSA layer, a copy stream transfers the query and weights to the CPU as soon as they are ready. The GPU can append new compressed keys while the CPU scores the stable history. Each replay uses the current page table and physical write destinations to identify pages that may change, including pages shared between requests.
 
 The CPU waits for the writer before scoring any affected page. It applies ReLU and the head weights to the inner products and selects the final top-k across the full sequence. The next GPU graph segment uses these positions for HiSparse swap-in and attention.
 

@@ -481,6 +481,7 @@ def is_deepseek_v4(config) -> bool:
 
 
 def supports_dsv4_indexer_offload(config, device: str) -> bool:
+    """Select host C4 index storage and CPU decode scoring when HiSparse is on."""
     # Flash and Pro share an architecture name. Use the checkpoint geometry
     # so local, renamed and quantized Flash checkpoints follow the same path.
     return (
@@ -488,6 +489,7 @@ def supports_dsv4_indexer_offload(config, device: str) -> bool:
         and _hf_arch(config) == "DeepseekV4ForCausalLM"
         and _hf_attr(config, "model_type") == "deepseek_v4"
         and _hf_attr(config, "hidden_size") == 4096
+        and not envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.get()
     )
 
 

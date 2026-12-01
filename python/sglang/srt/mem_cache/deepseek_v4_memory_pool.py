@@ -1095,11 +1095,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
         self.offload_c4_indexer = offload_c4_indexer
-        # Offloaded keys cover the full allocator's logical slots, including on
-        # stages with no C128 pool. Older callers supply that extent in C128 units.
+        # HiSparse indexes full logical C4 slots on either device or host, even
+        # on stages without a C128 pool. Older callers pass the extent in C128 units.
         c4_logical_size = (
             full_size // 4
-            if offload_c4_indexer and full_size is not None
+            if full_size is not None and (enable_hisparse or offload_c4_indexer)
             else c128_size * 32
         )
 

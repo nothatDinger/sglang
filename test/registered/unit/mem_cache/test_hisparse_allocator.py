@@ -114,7 +114,7 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
             max_num_reqs=4,
             swa_size=full_size,
             c4_size=full_size // 4,
-            c128_size=2 * full_size // 128,  # sizes the C4 logical index space
+            c128_size=0,
             c4_state_pool_size=16,
             c128_state_pool_size=0,
             page_size=page_size,
