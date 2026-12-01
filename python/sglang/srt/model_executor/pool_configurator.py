@@ -1346,12 +1346,17 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         else:
             # One FlashMLA-layout latent slot, in bytes.
             self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
-        # HIP takes the FP4-accurate byte count here. The NVIDIA FP4 path
-        # keeps the FP8 estimate.
-        self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
-            self.indexer_head_dim,
-            _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
-        )
+        # Static HBM per logical C4 index slot. Offload keeps its persistent
+        # keys and scales in pinned memory; prefill pages live with the request.
+        enable_hisparse = get_memory().enable_hisparse
+        if enable_hisparse and supports_dsv4_indexer_offload(cfg.hf_config, kvc.device):
+            self.indexer_bytes_per_token = 0
+        else:
+            # HIP prices FP4 directly. NVIDIA keeps the FP8 estimate.
+            self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
+                self.indexer_head_dim,
+                _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+            )
         self.context_len = kvc.model_config.context_len
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
         stage = range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
@@ -1387,12 +1392,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.disaggregation_decode_extra_slots = (
             get_disagg().disaggregation_decode_extra_slots or 0
         )
-        if get_memory().enable_hisparse:
+        if enable_hisparse:
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
             self.c4_shrink_factor = parse_hisparse_config().host_to_device_ratio
-            if supports_dsv4_indexer_offload(cfg.hf_config, kvc.device):
-                self.indexer_bytes_per_token = 0
         else:
             self.c4_shrink_factor = 1
         assert self.c4_shrink_factor >= 1
@@ -1431,7 +1434,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             unified_fp8=self._unified_fp8,
             disaggregation_mode=self.disaggregation_mode,
             pp_size=kvc.pp_size,
-            enable_hisparse=get_memory().enable_hisparse,
+            enable_hisparse=enable_hisparse,
         )
 
         if self.is_speculative:
@@ -1700,11 +1703,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 self._get_paged_kv_bytes_per_token(ratio) + self.low_ratio_index_bytes
             ) / ratio
         if ratio == 4:
-            c4_frac = 1 / (4 * self.c4_shrink_factor)
-            return (
-                c4_frac * self._get_paged_kv_bytes_per_token(4)
-                + 1 / 4 * self.indexer_bytes_per_token
+            device_kv_bytes = (
+                self._get_paged_kv_bytes_per_token(4) / self.c4_shrink_factor
             )
+            return (device_kv_bytes + self.indexer_bytes_per_token) / 4
         assert ratio == 128, f"unsupported compression ratio: {ratio}"
         return 1 / 128 * self._get_paged_kv_bytes_per_token(128)
 

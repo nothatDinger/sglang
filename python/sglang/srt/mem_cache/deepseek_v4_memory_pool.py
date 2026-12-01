@@ -612,7 +612,7 @@ class DeepSeekV4IndexerPool(KVCache):
 
     def _create_buffer(self):
         page_bytes = self.page_size * self.get_bytes_per_token()
-        # Same page count as the KV pool of this ratio: PD registers both by page.
+        # Include the reserved logical page in the indexer's own slot space.
         num_pages = _num_dsv4_physical_kv_pages(
             self.size, self.page_size, self.global_page_size
         )
@@ -1095,7 +1095,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
         self.offload_c4_indexer = offload_c4_indexer
-        c4_logical_size = c128_size * 32
+        # Offloaded keys cover the full allocator's logical slots, including on
+        # stages with no C128 pool. Older callers supply that extent in C128 units.
+        c4_logical_size = (
+            full_size // 4
+            if offload_c4_indexer and full_size is not None
+            else c128_size * 32
+        )
 
         self.max_num_reqs = max_num_reqs
         # PD preallocation can exceed max_num_reqs;
@@ -1116,7 +1122,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         logger.info(
             "Initialize DeepSeekV4TokenToKVPool with "
             f"{max_num_reqs=} {swa_size=} {c4_size=} "
-            f"{c4_logical_size=} {c128_size=} "
+            f"{c4_logical_size=} {offload_c4_indexer=} {c128_size=} "
             f"{c4_state_pool_size=} {c128_state_pool_size=} "
             f"unified={self._unified_kv} unified_fp8={self._unified_kv_fp8}"
         )

@@ -440,7 +440,9 @@ class TestV41KVPoolLayouts(CustomTestCase):
             enable_memory_saver=False,
             compression_ratios=ratios,
             kv_source_layers=kv_source_layers,
-            full_size=FULL_SIZE,
+            full_size=sizes.get("full_size", FULL_SIZE),
+            enable_hisparse=sizes.get("enable_hisparse", False),
+            offload_c4_indexer=sizes.get("offload_c4_indexer", False),
             kv_layout=kv_layout,
             compressed_kv_layout=compressed,
         )
@@ -792,6 +794,48 @@ class TestV41KVPoolLayouts(CustomTestCase):
         c4_kv_rows = _num_dsv4_physical_kv_pages(PAGE_SIZE, PAGE_SIZE // 4, PAGE_SIZE)
         self.assertEqual(rows[:2], [c4_kv_rows] * 2)  # c4 KV, then its indexer
         self.assertEqual(min(rows), c4_kv_rows)
+
+    def test_hisparse_host_index_covers_full_logical_slots(self):
+        def allocate_mapped(shape, dtype, device):
+            host = torch.zeros(shape, dtype=dtype)
+            return host, host.view_as(host)
+
+        full_tokens = 32768
+        logical_slots = full_tokens // 4
+        for ratio in (1, 2, 3, 4):
+            for full_size, c128_size in ((full_tokens, 0), (None, full_tokens // 128)):
+                with (
+                    self.subTest(ratio=ratio, full_size=full_size),
+                    patch(
+                        "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
+                        side_effect=allocate_mapped,
+                    ),
+                ):
+                    pool = self.make_pool(
+                        [4, 0, 4],
+                        [],
+                        KVLayout.V4,
+                        full_size=full_size,
+                        c4_size=logical_slots // ratio,
+                        c128_size=c128_size,
+                        c4_state_pool_size=16,
+                        enable_hisparse=True,
+                        offload_c4_indexer=True,
+                    )
+                    self.assertEqual(pool.c4_kv_pool.size, logical_slots // ratio)
+                    self.assertEqual(pool.c4_logical_size, logical_slots)
+                    index = pool.c4_indexer_kv_pool
+                    self.assertEqual(index.size, logical_slots)
+                    self.assertEqual(len(index.host_buffers), 2)
+                    pages = _num_dsv4_physical_kv_pages(
+                        logical_slots, PAGE_SIZE // 4, PAGE_SIZE
+                    )
+                    for layer, host in enumerate(index.host_buffers):
+                        self.assertEqual(host.nbytes, pages * (PAGE_SIZE // 4) * 132)
+                        self.assertEqual(
+                            host.data_ptr(),
+                            index.get_index_k_with_scale_buffer(layer).data_ptr(),
+                        )
 
 
 class TestDSparkDraftRingWithEncoderReplay(CustomTestCase):

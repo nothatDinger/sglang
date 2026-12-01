@@ -1958,6 +1958,62 @@ class TestSWAPoolFloor(CustomTestCase):
                 0.1 * cfg.bytes_per_swa_token + 585 / 4 + 864 / 128 + 132 / 4,
             )
 
+    def test_dsv4_flash_hisparse_offload_returns_index_bytes_to_kv(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+
+        runner = _make_model_runner(
+            self,
+            num_layers=4,
+            page_size=256,
+            sliding_window_size=128,
+            max_running_requests=2,
+            enable_hisparse=True,
+        )
+        runner.device = "cuda"
+        runner.kv_cache_dtype_str = "fp8_e4m3"
+        cfg = runner.model_config
+        cfg.qk_nope_head_dim, cfg.index_head_dim, cfg.window_size = 448, 128, 128
+        cfg.compress_ratios = [0, 4, 4, 128]
+        cfg.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+        cfg.hf_config.model_type, cfg.hf_config.hidden_size = "deepseek_v4", 4096
+        cfg.hf_config.kv_source_layer_ids = []
+        budget = 64 << 20
+        for ratio in (1, 2, 3, 4):
+            _publish_config(
+                self,
+                dsv4_attn_backend="flashmla",
+                enable_hisparse=True,
+                page_size=256,
+                max_running_requests=2,
+                hisparse_config=f'{{"host_to_device_ratio": {ratio}}}',
+            )
+            with self.subTest(ratio=ratio), envs.SGLANG_DSV4_KV_LAYOUT.override("v4"):
+                offload = DSV4PoolConfigurator(runner)
+                # Hold geometry and HiSparse settings fixed for the resident control.
+                with patch(
+                    "sglang.srt.model_executor.pool_configurator.supports_dsv4_indexer_offload",
+                    return_value=False,
+                ):
+                    resident = DSV4PoolConfigurator(runner)
+                self.assertEqual(
+                    offload._compressed_bytes_per_full_token(4), 585 / (4 * ratio)
+                )
+                self.assertEqual(
+                    resident.bytes_per_full_token - offload.bytes_per_full_token,
+                    2 * 132 / 4,
+                )
+                before = resident.calculate_pool_sizes(budget, 256)
+                after = offload.calculate_pool_sizes(budget, 256)
+                self.assertGreater(
+                    after.full_max_total_num_tokens, before.full_max_total_num_tokens
+                )
+                self.assertGreater(
+                    after.c4_max_total_num_tokens, before.c4_max_total_num_tokens
+                )
+                fixed = offload.calculate_pool_sizes_from_max_tokens(32768, 256)
+                self.assertEqual(fixed.c4_max_total_num_tokens, 32768 // (4 * ratio))
+
     def _dspark_replay_planner(self, *, draft_ring):
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 
