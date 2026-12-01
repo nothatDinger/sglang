@@ -89,6 +89,7 @@ from sglang.srt.utils.device import (
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.attention.dsv4.prefill_index_cache import PrefillIndexCache
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
     from sglang.srt.layers.engram_staging import StagedRows
@@ -601,6 +602,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # None for decode and synthetic capture batches. Running decode requests in
     # a mixed batch also end at a prediction boundary.
     extend_is_final_cpu: Optional[List[bool]] = None
+    hisparse_prefill_caches: Optional[List[PrefillIndexCache]] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -1030,6 +1032,25 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if id(req) not in decoding_req_ids
             )
 
+        hisparse_prefill_caches = None
+        if (
+            extend_is_final_cpu is not None
+            and batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and getattr(
+                getattr(model_runner, "token_to_kv_pool", None),
+                "offload_c4_indexer",
+                False,
+            )
+            is True
+        ):
+            from sglang.srt.layers.attention.dsv4.prefill_index_cache import (
+                request_index_caches,
+            )
+
+            hisparse_prefill_caches = request_index_caches(
+                batch.reqs, extend_is_final_cpu
+            )
+
         from sglang.srt.model_executor.model_runner import ModelRunner
 
         # Only a real ModelRunner owns watermark state; lightweight stand-ins skip it.
@@ -1098,6 +1119,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             beam=beam,
             contains_last_prefill_chunk=contains_last_prefill_chunk,
             extend_is_final_cpu=extend_is_final_cpu,
+            hisparse_prefill_caches=hisparse_prefill_caches,
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
@@ -2216,6 +2238,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         rank_size = get_parallel().tp_size
         tokens_padded = (tokens + rank_size - 1) // rank_size * rank_size
         self._pad_inputs_to_size(model_runner, tokens_padded, self.batch_size)
+
+    def release_finished_prefill_index_pages(self) -> None:
+        for i, owner in enumerate(self.hisparse_prefill_caches or ()):
+            if self.extend_is_final_cpu is None or self.extend_is_final_cpu[i]:
+                owner.clear()
 
     def post_forward_mlp_sync_batch(self, logits_output: LogitsProcessorOutput):
         if self._original_forward_mode is not None:

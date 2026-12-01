@@ -381,6 +381,7 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
+    req.kv.drop_prefill_index_cache()
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:

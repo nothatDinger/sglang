@@ -1260,6 +1260,21 @@ class DeepseekV4HipRadixBackend(
             if need_compress and self.has_c4
             else None
         )
+        if indexer_metadata is not None:
+            self._prepare_prefill_index_cache(
+                forward_batch,
+                indexer_metadata,
+                physical_out_loc=core_attn_metadata.c4_out_loc,
+                seq_lens=seq_lens_cpu,
+                extend_lens=extend_seq_lens_cpu,
+                req_pool_indices=req_pool_indices,
+                causal_seq_lens=seq_lens_casual,
+                query_index=slice(
+                    get_parallel().attn_cp_rank, None, get_parallel().attn_cp_size
+                )
+                if cp_active
+                else None,
+            )
         if not need_compress:
             create = _create_dummy_paged_compress_data
         else:
@@ -1738,9 +1753,12 @@ class DeepseekV4HipRadixBackend(
                 prepare_fp4_k_write_metadata,
             )
 
+            mirror = metadata.indexer_metadata.prefill_index
             metadata.fp4_k_write_metadata = prepare_fp4_k_write_metadata(
                 metadata.c4_compress_metadata,
-                metadata.core_attn_metadata.c4_out_loc,
+                mirror.out_loc
+                if mirror is not None
+                else metadata.core_attn_metadata.c4_out_loc,
                 self.max_kv_len,
             )
             metadata.fp4_q_positions = metadata.core_attn_metadata.positions.to(
@@ -1936,8 +1954,9 @@ class DeepseekV4HipRadixBackend(
         )
 
         indexer_metadata = metadata.indexer_metadata
+        mirror = indexer_metadata.prefill_index
         metadata.fp4_prefill_workspace = prepare_fp4_prefill_workspace(
-            indexer_metadata.page_table,
+            mirror.page_table if mirror is not None else indexer_metadata.page_table,
             indexer_metadata.compressed_seq_lens,
             workspace=metadata.fp4_prefill_workspace,
         )

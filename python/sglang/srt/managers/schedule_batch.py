@@ -160,6 +160,7 @@ if TYPE_CHECKING:
 
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.layers.attention.dsv4.prefill_index_cache import PrefillIndexCache
     from sglang.srt.layers.engram_staging import StagedRows
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.scheduler_components.metrics_reporter import PrefillStats
@@ -279,6 +280,8 @@ class ReqKvInfo:
     # Match observations and scheduling state stay on the Req itself.
     req_pool_idx: Optional[int] = None  # req_to_token row, the register for the slots
 
+    prefill_index_cache: Optional[PrefillIndexCache] = None
+
     # The request's own KV is [cache_protected_len, kv_allocated_len). Only the
     # methods below write the lengths.
     cache_protected_len: int = 0  # Tree cache owns [0, here) (matched or inserted)
@@ -360,6 +363,11 @@ class ReqKvInfo:
         self.kv_allocated_len = 0
         self.window_evicted_seqlens.clear()
 
+    def drop_prefill_index_cache(self) -> None:
+        if self.prefill_index_cache is not None:
+            self.prefill_index_cache.clear()
+            self.prefill_index_cache = None
+
     def set_row_len(self, end: int) -> None:
         """The row holds exactly [0, end), all of it committed."""
         self.kv_allocated_len = end
@@ -426,6 +434,7 @@ class ReqKvInfo:
         """A retracted request, its row already released, starts over: the tree
         prefix, the committed length and the mamba state are reset."""
         assert not self.holds_kv, "expect it is already released"
+        self.drop_prefill_index_cache()
         self.clear_tree_prefix()
         self.mamba_pool_idx = None
         self.mamba_ping_pong_track_buffer = None

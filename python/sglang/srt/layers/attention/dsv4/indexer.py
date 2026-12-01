@@ -42,6 +42,10 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     PagedIndexerMetadata,
     iter_row_chunks,
 )
+from sglang.srt.layers.attention.dsv4.prefill_index_cache import (
+    PrefillIndexBatch,
+    PrefillIndexCache,
+)
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_row_bytes,
@@ -905,14 +909,20 @@ class C4IndexerBackendMixin:
             # until the CPU has consumed their copies from the transfer stream.
             del q_indexer, weights
         else:
-            self._score_c4_indexer_on_device(
-                c4_indexer,
-                forward_batch,
-                q_indexer,
-                weights,
-                c4_sparse_page_indices,
-                raw_indices,
-            )
+            try:
+                self._score_c4_indexer_on_device(
+                    c4_indexer,
+                    forward_batch,
+                    q_indexer,
+                    weights,
+                    c4_sparse_page_indices,
+                    raw_indices,
+                )
+            finally:
+                if indexer_metadata.prefill_index is not None:
+                    indexer_metadata.prefill_index.finish_layer(
+                        (id(token_to_kv_pool), c4_indexer.layer_id)
+                    )
 
         if hisparse_coordinator is not None:
             if hisparse_decode:
@@ -940,6 +950,48 @@ class C4IndexerBackendMixin:
                 c4_indexer.layer_id
             ].compress_layer_id
             indexer_capturer.capture(compress_layer_id, raw_indices)
+
+    def _prepare_prefill_index_cache(
+        self,
+        forward_batch: Optional[ForwardBatch],
+        metadata: Optional[PagedIndexerMetadata],
+        *,
+        physical_out_loc: torch.Tensor,
+        seq_lens: Optional[List[int]],
+        extend_lens: Optional[List[int]],
+        req_pool_indices: torch.Tensor,
+        causal_seq_lens: torch.Tensor,
+        query_index: torch.Tensor | slice | None = None,
+    ) -> None:
+        if (
+            forward_batch is None
+            or metadata is None
+            or not getattr(self.token_to_kv_pool, "offload_c4_indexer", False)
+            or forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        ):
+            return
+        assert seq_lens is not None and extend_lens is not None
+        caches = getattr(forward_batch, "hisparse_prefill_caches", None)
+        if caches is None:
+            # External forwards without a scheduler owner use a batch-local
+            # mirror and restore any existing prefix from registered host pages.
+            caches = [PrefillIndexCache() for _ in seq_lens]
+            forward_batch.hisparse_prefill_caches = caches
+        n = len(caches)
+        finals = getattr(forward_batch, "extend_is_final_cpu", None) or [True] * n
+        metadata.prefill_index = PrefillIndexBatch(
+            req_to_token=self.req_to_token,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens[:n],
+            extend_lens=extend_lens[:n],
+            page_size=metadata.compressed_page_size,
+            physical_out_loc=physical_out_loc,
+            max_pages=metadata.page_table.size(1),
+            causal_seq_lens=causal_seq_lens,
+            query_index=query_index,
+            caches=caches,
+            finals=finals[:n],
+        )
 
     def _hisparse_prefill_shard(
         self,
@@ -1000,6 +1052,12 @@ class C4IndexerBackendMixin:
         raw_indices: Optional[torch.Tensor],
     ) -> None:
         indexer_metadata = self.forward_metadata.indexer_metadata
+        mirror = indexer_metadata.prefill_index
+        buffers = (
+            mirror.take_for_scoring((id(self.token_to_kv_pool), c4_indexer.layer_id))
+            if mirror is not None
+            else None
+        )
         num_rows, topk = c4_sparse_page_indices.shape
         shard = self._hisparse_prefill_shard(
             forward_batch, c4_indexer, indexer_metadata, num_rows, topk
@@ -1013,6 +1071,8 @@ class C4IndexerBackendMixin:
                 c4_sparse_page_indices,
                 raw_indices,
                 indexer_metadata,
+                buffers=buffers,
+                score_pages=mirror.page_table if mirror is not None else None,
             )
             return
 
@@ -1032,6 +1092,8 @@ class C4IndexerBackendMixin:
             c4_sparse_page_indices[rows],
             local[:local_rows],
             shard.local_metadata,
+            buffers=buffers,
+            score_pages=mirror.page_table[rows] if mirror is not None else None,
         )
         # Exchange logical positions. Physical page allocations may differ
         # across TP ranks. Reuse the final output for the gather when possible.
@@ -1057,6 +1119,9 @@ class C4IndexerBackendMixin:
         c4_sparse_page_indices: torch.Tensor,
         raw_indices: Optional[torch.Tensor],
         indexer_metadata: PagedIndexerMetadata,
+        *,
+        buffers: Optional[tuple[torch.Tensor, ...]] = None,
+        score_pages: Optional[torch.Tensor] = None,
     ) -> None:
         token_to_kv_pool = self.token_to_kv_pool
         metadata = self.forward_metadata
@@ -1116,6 +1181,12 @@ class C4IndexerBackendMixin:
         page_table = _match_indexer_rows(
             indexer_metadata.page_table, query_rows, value=0
         )
+        # TopK maps to canonical attention slots even when MQA reads local HBM.
+        score_pages = (
+            page_table
+            if score_pages is None
+            else _match_indexer_rows(score_pages, query_rows, value=0)
+        )
         _use_tilelang = (
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.get() and not use_fp4_indexer
         )
@@ -1132,7 +1203,7 @@ class C4IndexerBackendMixin:
         ):
             _c4sl = _c4sl.unsqueeze(-1)
         nonpaged_plan = None
-        if not use_aiter_fp4:
+        if not use_aiter_fp4 and buffers is None:
             nonpaged_plan = self._get_nonpaged_indexer_plan(
                 c4_indexer=c4_indexer,
                 forward_batch=forward_batch,
@@ -1232,10 +1303,15 @@ class C4IndexerBackendMixin:
                 is_decode = True
             # Hoisted: these await this layer's KV transfer, which every chunk
             # would otherwise re-await.
-            k_payload = token_to_kv_pool.get_index_k_fp4_payload_buffer(
-                c4_indexer.layer_id
-            )
-            k_scale = token_to_kv_pool.get_index_k_fp4_scale_buffer(c4_indexer.layer_id)
+            if buffers is None:
+                k_payload = token_to_kv_pool.get_index_k_fp4_payload_buffer(
+                    c4_indexer.layer_id
+                )
+                k_scale = token_to_kv_pool.get_index_k_fp4_scale_buffer(
+                    c4_indexer.layer_id
+                )
+            else:
+                k_payload, k_scale = buffers
 
             def run_fp4_indexer(rows: slice) -> None:
                 logits = aiter_fp4_paged_mqa_logits(
@@ -1244,7 +1320,7 @@ class C4IndexerBackendMixin:
                     k_payload=k_payload,
                     k_scale=k_scale,
                     weights=weights[rows],
-                    page_table=page_table[rows],
+                    page_table=score_pages[rows],
                     c4_seq_lens=c4_seq_lens[rows],
                     weight_scale=c4_indexer.weight_scale,
                     is_decode=is_decode,
@@ -1270,8 +1346,12 @@ class C4IndexerBackendMixin:
                         slice(start, min(start + rows_per_chunk, query_rows))
                     )
         else:
-            c4_indexer_kv_cache = token_to_kv_pool.get_index_k_with_scale_buffer(
-                layer_id=c4_indexer.layer_id,
+            c4_indexer_kv_cache = (
+                buffers[0]
+                if buffers is not None
+                else token_to_kv_pool.get_index_k_with_scale_buffer(
+                    layer_id=c4_indexer.layer_id
+                )
             )
             assert c4_indexer_kv_cache.dim() == 2
             head_dim_with_sf = 68 if use_fp4_indexer else 132
@@ -1290,7 +1370,7 @@ class C4IndexerBackendMixin:
                     c4_indexer_kv_cache,
                     weights[rows],
                     _c4sl[rows],
-                    page_table[rows],
+                    score_pages[rows],
                     metadata,
                     indexer_metadata.max_compressed_seq_len,
                     False,

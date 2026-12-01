@@ -100,6 +100,19 @@ def _bcg_config(
 
 
 class TestCPBCGConfiguration(CustomTestCase):
+    def test_flash_hisparse_prefill_stays_eager_after_cp_resolution(self):
+        with _bcg_config() as cfg:
+            cfg.enable_hisparse = True
+            cfg.device = "cuda"
+            cfg._model_config = SimpleNamespace(
+                hf_config={
+                    "architectures": ["DeepseekV4ForCausalLM"],
+                    "model_type": "deepseek_v4",
+                    "hidden_size": 4096,
+                }
+            )
+            self.assertFalse(supports_prefill_cp_bcg(cfg))
+
     def test_interleave_backend_selects_the_matching_adapter(self):
         self.assertIs(
             get_cp_bcg_input_type(

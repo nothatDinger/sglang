@@ -48,7 +48,9 @@ For DeepSeek V4, the prefill instance sends C4 KV to the decode host pool and C1
 
 ### DeepSeek-V4-Flash index key cache
 
-DeepSeek-V4-Flash supports index key offload in standalone and PD-disaggregated servers. With HiSparse on CUDA, ROCm, or Intel XPU, each CSA layer's index key cache and scales live entirely in pinned host memory. The GPU compressor writes directly to that allocation through a non-owning device mapping. Budget 132 host bytes per compressed token per CSA layer for FP8 index keys, or 68 bytes for FP4.
+DeepSeek-V4-Flash supports index key offload in standalone and PD-disaggregated servers. With HiSparse on CUDA, ROCm, or Intel XPU, each CSA layer keeps two copies of a request's index keys and scales during prefill. The compressor appends to device memory. GPU scoring reads the device copy across chunks, while a separate stream backs up newly compressed rows to pinned host memory. After TopK, the scoring stream waits for that layer's backup. A request that starts from a cached prefix restores the matched keys to device memory once.
+
+The final prefill chunk releases the request's device pages after GPU scoring and the backup have consumed them. Other requests can continue their prefill with their device copies. Decode uses the host cache, including for new key writes. Budget 132 host bytes per compressed token per CSA layer for FP8 index keys, or 68 bytes for FP4. Allow additional device memory for the prompts currently in prefill. This path runs prefill eagerly because its device page allocations follow individual requests.
 
 With `--enable-hisparse`, DeepSeek-V4-Flash uses breakable CUDA Graphs for decode by default on these platforms. At each CSA layer, a copy stream transfers the query and weights to the CPU as soon as they are ready. The GPU can append new compressed keys while the CPU scores the stable history. Each replay uses the current page table and physical write destinations to identify pages that may change, including pages shared between requests.
 
@@ -58,7 +60,7 @@ Use `--disable-decode-cuda-graph` to run decode eagerly. Intel XPU also uses eag
 
 With attention tensor parallelism and `attn_cp_size=1`, each rank scores a share of a multi-row decode batch. The ranks exchange only the selected logical positions before each local HiSparse swap-in. Single-row batches skip this collective. This applies to eager and CUDA Graph decode.
 
-During eager FP8 prefill on NVIDIA GPUs with attention TP and `attn_cp_size=1`, each GPU scores a share of the query tokens in chunks of at least 512 rows. The GPUs read their host-resident index keys, exchange the selected logical positions, and map them through their local page tables. For example, a 4096-token chunk from one prompt gives each of eight attention TP ranks 512 queries to score. To compare input throughput with replicated scoring, set `SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD=0` and use the same `--chunked-prefill-size` for both runs.
+During eager FP8 prefill on NVIDIA GPUs with attention TP and `attn_cp_size=1`, each GPU scores a share of the query tokens in eligible chunks of at least 512 rows. Each GPU reads its local device copy of the keys. The ranks exchange the selected logical positions and map them through their own attention page tables. For example, a 4096-token chunk from one prompt gives each of eight attention TP ranks 512 queries to score. To compare input throughput with replicated scoring, set `SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD=0` and use the same `--chunked-prefill-size` for both runs.
 
 The CPU extension builds on first use with a C++ compiler, OpenMP and Ninja. It uses AVX-512F when the host supports it. By default it divides the CPU budget from the process affinity and cgroup v2 quota among the local model workers. Set `SGLANG_DSV4_CPU_INDEXER_THREADS` to a positive integer to choose the maximum scoring threads per rank, for example when each rank already has a dedicated CPU set.
 

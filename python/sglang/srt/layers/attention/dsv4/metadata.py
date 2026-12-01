@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.cpu_indexer import CPUDecodeIndexer
+from sglang.srt.layers.attention.dsv4.prefill_index_cache import PrefillIndexBatch
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_budget_bytes,
@@ -240,6 +241,9 @@ class PagedIndexerMetadata:
     nonpaged_plan: Optional[NonPagedIndexerPlan] = field(
         init=False, repr=False, default=None
     )
+    prefill_index: Optional[PrefillIndexBatch] = field(
+        init=False, repr=False, default=None
+    )
     hisparse_prefill_shard: Optional[HiSparsePrefillShard] = field(
         init=False, repr=False, default=None
     )
@@ -450,6 +454,7 @@ class PagedIndexerMetadata:
             "topk_metadata_chunks",
             "cpu_indexer",
             "hisparse_prefill_shard",
+            "prefill_index",
         ]
         copy_metadata(
             src=other,

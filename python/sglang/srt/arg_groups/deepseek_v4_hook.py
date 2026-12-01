@@ -137,13 +137,14 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
     _resolve_engram_config(server_args)
 
-    if (
-        cfg.enable_hisparse
-        and cfg.cuda_graph_config.decode.backend != Backend.DISABLED
-        and supports_dsv4_indexer_offload(
-            model_config_of(server_args).hf_config, cfg.device
-        )
+    if cfg.enable_hisparse and supports_dsv4_indexer_offload(
+        model_config_of(server_args).hf_config, cfg.device
     ):
+        # A prefill request owns device pages whose addresses change as its
+        # prompt grows and are released when its final chunk finishes.
+        graph = with_phase(
+            cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+        )
         # Each CSA layer runs CPU TopK between the GPU index-K write and swap-in.
         backend = Backend.BREAKABLE
         if (
@@ -153,16 +154,17 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         ):
             # The memory saver's pauseable segment capture requires torch.cuda.graph.
             backend = Backend.DISABLED
-        if cfg.cuda_graph_config.decode.backend != backend:
+        if graph.decode.backend != Backend.DISABLED:
+            graph = with_phase(graph, Phase.DECODE, backend=backend)
+        if graph != cfg.cuda_graph_config:
             declare_resolution(
                 server_args,
                 "apply_deepseek_v4_defaults",
-                cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.DECODE, backend=backend
-                ),
+                cuda_graph_config=graph,
             )
             logger.info(
-                "HiSparse CPU C4 indexer selected decode graph backend '%s'.", backend
+                "HiSparse C4 index cache selected eager prefill and decode graph backend '%s'.",
+                graph.decode.backend,
             )
 
     if cfg.dsv4_attn_backend == "auto":

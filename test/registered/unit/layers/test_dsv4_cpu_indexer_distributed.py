@@ -177,8 +177,31 @@ def _check_prefill_rank(rank, device, batch_sizes=(512, 513)):
                     layer, batch, q, weights, ref_physical, ref_raw
                 )
                 assert meta.hisparse_prefill_shard is None
+            # The prefill score kernel indexes device-local pages. Its TopK
+            # must still address this rank's differently ordered physical KV.
+            local_keys = payload.to(device).clone()
+            meta.prefill_index = SimpleNamespace(
+                page_table=(
+                    (row % 2)[:, None] * pages_per_req + torch.arange(pages_per_req)
+                )
+                .int()
+                .to(device),
+                take_for_scoring=lambda layer_key: (local_keys,),
+            )
+            with envs.SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD.override(False):
+                backend._score_c4_indexer_on_device(
+                    layer, batch, q, weights, physical, None
+                )
+                torch.testing.assert_close(
+                    physical.sort().values, ref_physical.sort().values
+                )
             with (
                 envs.SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD.override(True),
+                patch.object(
+                    backend.token_to_kv_pool,
+                    "get_index_k_with_scale_buffer",
+                    side_effect=AssertionError("prefill scored the host pool"),
+                ),
                 patch.object(
                     backend, "_score_c4_rows", wraps=backend._score_c4_rows
                 ) as score,

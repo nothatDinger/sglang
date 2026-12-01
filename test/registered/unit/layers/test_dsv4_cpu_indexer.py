@@ -5,6 +5,7 @@ from unittest.mock import Mock, call, patch
 
 import torch
 
+from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
 from sglang.srt.arg_groups.deepseek_v4_hook import apply_deepseek_v4_defaults
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
@@ -13,7 +14,6 @@ from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     _cpu_kernel,
     _CPUIndexQuery,
     _dequantize_query,
-    _key_views,
     _value_table,
     cpu_index_topk,
 )
@@ -43,7 +43,7 @@ register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 
 class TestC4CPUIndexer(unittest.TestCase):
-    def test_graph_resolution_only_for_hisparse_flash_decode(self):
+    def test_graph_resolution_for_hisparse_flash(self):
         arch = "DeepseekV4ForCausalLM"
         for device, hisparse, hidden_size, pause_graph, requested, expected in (
             ("cuda", True, 4096, False, Backend.FULL, Backend.BREAKABLE),
@@ -65,7 +65,10 @@ class TestC4CPUIndexer(unittest.TestCase):
                 enable_memory_saver=True,
                 engram_config=None,
                 cuda_graph_config=CudaGraphConfig.from_dict(
-                    {"decode": {"backend": requested, "bs": [1, 4]}}
+                    {
+                        "decode": {"backend": requested, "bs": [1, 4]},
+                        "prefill": {"backend": Backend.BREAKABLE, "bs": [512]},
+                    }
                 ),
                 kv_cache_dtype="fp8_e4m3",
                 dsv4_attn_backend="flashmla",
@@ -87,7 +90,13 @@ class TestC4CPUIndexer(unittest.TestCase):
                 resolved = resolved_view(cfg).cuda_graph_config
                 self.assertEqual(resolved.decode.backend, expected)
                 self.assertEqual(resolved.decode.bs, [1, 4])
-                self.assertEqual(resolved.prefill, cfg.cuda_graph_config.prefill)
+                self.assertEqual(
+                    resolved.prefill.backend,
+                    Backend.DISABLED
+                    if hisparse and hidden_size == 4096
+                    else Backend.BREAKABLE,
+                )
+                self.assertEqual(resolved.prefill.bs, [512])
 
     def test_flash_model_gate(self):
         config = dict(
@@ -144,7 +153,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                         preshuffle=preshuffle,
                         weight_scale=1,
                     )
-                    keys, sf = _key_views(fused, None, 64, False, preshuffle)
+                    keys, sf = index_key_views(fused, None, 64, False, preshuffle)
                     for row, length in enumerate(lengths):
                         if length <= topk:
                             self.assertEqual(
@@ -219,7 +228,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 torch.testing.assert_close(
                     _dequantize_query((q, scale_q), FP8_DTYPE, split), qd
                 )
-                keys, sf = _key_views(payload, scales, 64, True, False)
+                keys, sf = index_key_views(payload, scales, 64, True, False)
                 logits = _cpu_kernel().fp4_scores(
                     qd[0], w[0] * 0.125, keys, sf, table[0], length, _value_table(None)
                 )

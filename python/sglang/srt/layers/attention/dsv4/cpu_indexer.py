@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -230,27 +231,6 @@ def _value_table(fp8_dtype: torch.dtype | None):
     return torch.arange(256, dtype=torch.uint8, device="cpu").view(fp8_dtype).float()
 
 
-def _key_views(payload, split_scales, page_size, fp4, preshuffle):
-    # Views only. Address a row as [page, slot // 16, slot % 16, group, byte]
-    # in all three wire layouts without gathering or transposing entire pages.
-    pages, tiles = payload.size(0), page_size // 16
-    if split_scales is not None:
-        assert fp4 and page_size == 64
-        keys = payload.view(pages, 4, tiles, 16, 16).permute(0, 2, 3, 1, 4)
-        scales = split_scales.view(pages, 4, 16, tiles).permute(0, 3, 2, 1)
-        return keys, scales
-
-    groups = 4 if fp4 else 8
-    keys, scales = payload.split((page_size * groups * 16, page_size * 4), dim=1)
-    if preshuffle and not fp4:
-        keys = keys.view(pages, tiles, groups, 16, 16).transpose(2, 3)
-    else:
-        keys = keys.view(pages, tiles, 16, groups, 16)
-    if not fp4:
-        scales = scales.view(torch.float32)
-    return keys, scales.view(pages, tiles, 16, -1)
-
-
 def _dequantize_query(q, fp8_dtype, split_fp4):
     if isinstance(q, torch.Tensor):
         return q.view(fp8_dtype).float().contiguous()
@@ -357,7 +337,9 @@ class _CPUIndexQuery:
         weights = self.weights.float().reshape(query.shape[:2]).contiguous()
         if split_scales is not None:
             weights = weights * weight_scale
-        keys, scales = _key_views(payload, split_scales, page_size, fp4, preshuffle)
+        keys, scales = index_key_views(
+            payload, split_scales, page_size, fp4, preshuffle
+        )
         values = _value_table(None if fp4 else fp8_dtype)
         score = _cpu_kernel().fp4_scores if fp4 else _cpu_kernel().fp8_scores
 

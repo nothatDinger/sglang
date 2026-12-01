@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import sglang
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -109,6 +110,15 @@ class TestRelease(CustomTestCase):
             calls,
             ["counts", "mm", "session", CacheRequestOutcome.ABORT, "beam", False],
         )
+
+    def test_abort_drops_prefill_index_pages_after_the_kv_row_was_returned(self):
+        calls = []
+        req = _req(FINISH_ABORT(), calls)
+        pages = MagicMock()
+        req.kv = ReqKvInfo(prefill_index_cache=pages)
+        self._release(req, calls)
+        pages.clear.assert_called_once_with()
+        self.assertIsNone(req.kv.prefill_index_cache)
 
     def test_leaves_the_attempt_of_a_checkpointed_release_to_the_cache(self):
         # A request a step aborted hands its KV to the cache, whose store

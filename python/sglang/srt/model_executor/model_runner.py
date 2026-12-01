@@ -2033,11 +2033,15 @@ class ModelRunner:
             ) as recorder_outputs,
             get_forward().scoped(forward_batch=forward_batch),
         ):
-            output = self._forward_raw(forward_batch, pp_proxy_tensors)
-            if self.enable_elastic_ep:
-                output = self._maybe_rebalance_after_rank_fault(
-                    output, forward_batch, pp_proxy_tensors
-                )
+            try:
+                output = self._forward_raw(forward_batch, pp_proxy_tensors)
+                if self.enable_elastic_ep:
+                    output = self._maybe_rebalance_after_rank_fault(
+                        output, forward_batch, pp_proxy_tensors
+                    )
+            finally:
+                if getattr(forward_batch, "hisparse_prefill_caches", None):
+                    forward_batch.release_finished_prefill_index_pages()
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()

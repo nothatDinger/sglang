@@ -1795,6 +1795,22 @@ class DeepseekV4AttnBackend(
             if need_compress and self.has_c4
             else None
         )
+        if indexer_metadata is not None:
+            query_index = cp_metadata.local_index if cp_active else None
+            if cp_active and query_index is None:
+                query_index = slice(
+                    get_parallel().attn_cp_rank, None, get_parallel().attn_cp_size
+                )
+            self._prepare_prefill_index_cache(
+                forward_batch,
+                indexer_metadata,
+                physical_out_loc=core_attn_metadata.c4_out_loc,
+                seq_lens=seq_lens_cpu,
+                extend_lens=extend_seq_lens_cpu,
+                req_pool_indices=req_pool_indices,
+                causal_seq_lens=seq_lens_casual,
+                query_index=query_index,
+            )
         if not need_compress:
             create = _create_dummy_paged_compress_data
         else:

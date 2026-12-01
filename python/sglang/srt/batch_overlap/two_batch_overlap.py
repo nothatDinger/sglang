@@ -618,6 +618,13 @@ class TboForwardBatchPreparer:
         # making deepcopy to be extra safe
         child_a.extend_seq_lens_cpu = copy.deepcopy(child_a.extend_seq_lens_cpu)
         child_a.extend_seq_lens_cpu[-1] = left_last_seq_token_num
+        if (
+            child_a.hisparse_prefill_caches
+            and child_a.extend_is_final_cpu
+            and right_first_seq_token_num
+        ):
+            # The right child still needs this request's device index keys.
+            child_a.extend_is_final_cpu[-1] = False
         child_b.extend_seq_lens_cpu = copy.deepcopy(child_b.extend_seq_lens_cpu)
         child_b.extend_seq_lens_cpu[0] = right_first_seq_token_num
         for child in [child_a, child_b]:
@@ -727,6 +734,7 @@ class TboForwardBatchPreparer:
             "extend_seq_lens_cpu",
             "extend_logprob_start_lens_cpu",
             "extend_is_final_cpu",
+            "hisparse_prefill_caches",
             "lora_ids",
             "rids",
         ]:
@@ -743,7 +751,10 @@ class TboForwardBatchPreparer:
             ):
                 output_dict[key] = None
                 continue
-            elif key == "rids" and len(old_value) != num_seqs:
+            elif (
+                key in ("rids", "hisparse_prefill_caches")
+                and len(old_value) != num_seqs
+            ):
                 output_dict[key] = old_value[
                     start_seq_index : min(end_seq_index, len(old_value))
                 ]

@@ -113,6 +113,9 @@ class RequestRetirer:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+        else:
+            # Between chunks the request may already have returned its KV row.
+            req.kv.drop_prefill_index_cache()
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""

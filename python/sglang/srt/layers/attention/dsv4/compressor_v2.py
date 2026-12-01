@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.dsv4 import (
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
@@ -226,6 +227,20 @@ class CompressorBackendMixin:
             kv_layout = token_to_kv_pool.get_extra_key_layout(layer_id)
             if hasattr(compress_kv_pool, "translate_loc_to_hisparse_device"):
                 out_loc = compress_kv_pool._translate_loc_to_hisparse_device(out_loc)
+        mirror = (
+            self.forward_metadata.indexer_metadata.prefill_index
+            if compressor.is_in_indexer
+            and compressor.ratio == 4
+            and getattr(token_to_kv_pool, "offload_c4_indexer", False)
+            else None
+        )
+        if mirror is not None:
+            mirror_key = (id(token_to_kv_pool), layer_id)
+            host = (kv_cache, kv_scale_cache) if use_hip_fp4 else (kv_cache,)
+            buffers = mirror.begin_layer(mirror_key, host)
+            kv_cache = buffers[0]
+            kv_scale_cache = buffers[1] if use_hip_fp4 else None
+            out_loc = mirror.out_loc
         self._forward_compress_all_in_one(
             kv_score_buffer=state_pool.kv_score_buffer.kv_score,
             kv_score_input=kv_score_input,
@@ -251,6 +266,13 @@ class CompressorBackendMixin:
                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
             ),
         )
+        if mirror is not None:
+            mirror.publish(
+                mirror_key,
+                host,
+                fp4=use_fp4_indexer,
+                preshuffle=aiter_can_use_preshuffle_paged_mqa(),
+            )
         online_c128_mtp = getattr(self, "online_c128_mtp", None)
         if online_c128_mtp is not None:
             online_c128_mtp.write_prefix_states(

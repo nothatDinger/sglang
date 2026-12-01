@@ -626,8 +626,7 @@ class DeepSeekV4IndexerPool(KVCache):
                 shape, torch.uint8, self.device
             )
             self.host_buffers.append(host)
-            # Each prefill and decode kernel addresses the same host allocation.
-            # Only the pinned CPU tensor owns the cache bytes.
+            # Persistent CPU backing for prefill backups, PD and decode.
             return device_view
 
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):

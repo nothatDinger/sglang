@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
 from sglang.srt.layers.cp.interleave import (
@@ -42,7 +43,14 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
     def supports(server_args) -> bool:
         # HIP compression metadata does not support padded CP graph replay yet.
         # The V4.1 adapter prepares embeddings on every rank and requires PP=1.
-        return not get_platform().is_hip and resolving_view(server_args).pp_size == 1
+        cfg = resolving_view(server_args)
+        if getattr(cfg, "enable_hisparse", False) and supports_dsv4_indexer_offload(
+            model_config_of(server_args).hf_config, cfg.device
+        ):
+            # The CP default is resolved after the model hook. Its graph
+            # cannot capture request-owned prefill index pages either.
+            return False
+        return not get_platform().is_hip and cfg.pp_size == 1
 
     def _max_local_tokens(self, extend_seq_lens):
         size = get_parallel().attn_cp_size
