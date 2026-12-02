@@ -16,7 +16,13 @@ from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
+from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.nvtx_utils import (
+    NVTX_FORWARD_ENABLED,
+    forward_nvtx_range,
+    profile_method,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -102,6 +108,7 @@ class CPUDecodeIndexer:
         return self.row_shard if rows > 1 else None
 
     @eager_on_graph
+    @profile_method("c4_index.prepare_metadata", nvtx_enabled=NVTX_FORWARD_ENABLED)
     def prepare(
         self,
         page_table: torch.Tensor,
@@ -125,6 +132,7 @@ class CPUDecodeIndexer:
             ]
 
     @eager_on_graph
+    @profile_method("c4_index.stage_query", nvtx_enabled=NVTX_FORWARD_ENABLED)
     def stage_query(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -177,6 +185,7 @@ class CPUDecodeIndexer:
             shard.gather_into(out, local)
 
     @eager_on_graph
+    @profile_method("c4_index.local_topk", nvtx_enabled=NVTX_FORWARD_ENABLED)
     def _write_local_topk(
         self,
         out: torch.Tensor,
@@ -206,7 +215,8 @@ class CPUDecodeIndexer:
             num_threads=self.num_threads,
         )
         # The next GPU segment consumes this buffer at its captured address.
-        out.copy_(indices, non_blocking=True)
+        with forward_nvtx_range("c4_index.submit_indices"):
+            out.copy_(indices, non_blocking=True)
 
 
 @cache
@@ -291,7 +301,10 @@ class _CPUIndexQuery:
         device_module = torch.get_device_module(device)
         copy_stream = _query_copy_stream(device)
         copy_stream.wait_stream(device_module.current_stream(device))
-        with device_module.stream(copy_stream):
+        with (
+            forward_nvtx_range("c4_index.submit_query"),
+            device_module.stream(copy_stream),
+        ):
             if isinstance(q, tuple):
                 packed, scales = q
                 self.q = (
@@ -329,36 +342,38 @@ class _CPUIndexQuery:
         if not self.rows:
             return result
         if self.query_ready is not None:
-            self.query_ready.synchronize()
+            with forward_nvtx_range("c4_index.wait_query"):
+                self.query_ready.synchronize()
 
-        payload, split_scales = self.host_buffers
-        fp4 = isinstance(self.q, tuple)
-        query = _dequantize_query(self.q, fp8_dtype, split_scales is not None)
-        weights = self.weights.float().reshape(query.shape[:2]).contiguous()
-        if split_scales is not None:
-            weights = weights * weight_scale
-        keys, scales = index_key_views(
-            payload, split_scales, page_size, fp4, preshuffle
-        )
-        values = _value_table(None if fp4 else fp8_dtype)
-        score = _cpu_kernel().fp4_scores if fp4 else _cpu_kernel().fp8_scores
+        with forward_nvtx_range("c4_index.prepare_inputs"):
+            payload, split_scales = self.host_buffers
+            fp4 = isinstance(self.q, tuple)
+            query = _dequantize_query(self.q, fp8_dtype, split_scales is not None)
+            weights = self.weights.float().reshape(query.shape[:2]).contiguous()
+            if split_scales is not None:
+                weights = weights * weight_scale
+            keys, scales = index_key_views(
+                payload, split_scales, page_size, fp4, preshuffle
+            )
+            values = _value_table(None if fp4 else fp8_dtype)
+            score = _cpu_kernel().fp4_scores if fp4 else _cpu_kernel().fp8_scores
+
+        detailed = detailed_annotations_enabled()
 
         def score_range(row, start, end):
             # A partial range always starts on a page boundary.
             pages = page_table[row, start // page_size :]
-            return score(
-                query[row],
-                weights[row],
-                keys,
-                scales,
-                pages,
-                end - start,
-                values,
-                num_threads,
-            )
+            q_row, w_row = query[row], weights[row]
+            length = end - start
+            name = f"c4_index.score slots={length}" if detailed else "c4_index.score"
+            with forward_nvtx_range(name):
+                return score(
+                    q_row, w_row, keys, scales, pages, length, values, num_threads
+                )
 
         def select(row, logits):
-            result[row].copy_(logits.topk(topk, sorted=False).indices)
+            with forward_nvtx_range("c4_index.select"):
+                result[row].copy_(logits.topk(topk, sorted=False).indices)
 
         # Preserve logical order for the single final TopK, including score ties.
         # Only keep partial logits for rows encountered while the writer is busy.
@@ -374,7 +389,8 @@ class _CPUIndexQuery:
                 deferred.append((row, prefix, length, history))
 
         if deferred and writes_done is not None:
-            writes_done.synchronize()
+            with forward_nvtx_range("c4_index.wait_key_writes"):
+                writes_done.synchronize()
         for row, prefix, length, history in deferred:
             suffix = score_range(row, prefix, length)
             select(row, suffix if history is None else torch.cat((history, suffix)))
