@@ -1202,6 +1202,15 @@ class Glm5NextModel(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
         )
+        if envs.SGLANG_INDEX_LAYER_AHEAD.get():
+            from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+                link_index_prediction_layers,
+            )
+
+            link_index_prediction_layers(
+                self.layers[self.start_layer : self.end_layer],
+                subbatch_start=self.first_k_dense_replace,
+            )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:

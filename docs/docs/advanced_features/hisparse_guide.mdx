@@ -78,6 +78,12 @@ During decode, the CPU computes the weighted ReLU dot products and selects logic
 
 Set `SGLANG_GLM_INDEX_OFFLOAD=0` before startup for a GPU-resident baseline. The baseline includes the full index in the GPU memory budget. Set it to `1` for a renamed local GLM-5.3 checkpoint. Speculative decoding, context parallelism, PD disaggregation and FP4 index configurations use their existing index paths.
 
+### Layer-ahead decode indexing
+
+With index offload on DeepSeek-V4-Flash or GLM-5.3, set `SGLANG_INDEX_LAYER_AHEAD=1` to enable approximate decode indexing. Each indexed layer uses its normalized attention input and the next indexed layer's projection weights to start scoring that layer's host index on a CPU worker. On DeepSeek V4 the predictor advances from CSA to CSA, skipping intervening HCA layers. The first indexed layer of each pipeline stage uses its own query.
+
+Each target layer writes its index keys from its actual input, scores any pages that may have changed and completes TopK before attention consumes the indices. Predictions can change the selected positions and generated output. The default is `0`.
+
 ## Server Arguments
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>

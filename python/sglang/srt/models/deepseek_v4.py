@@ -1839,6 +1839,13 @@ class MQALayer(MqaAttentionBase):
             q, _ = self.wq_a(x)
         return self._normalize_q_lora(q)
 
+    def predict_index_query(self, x, positions):
+        """Project the previous CSA's attention input with this CSA's weights."""
+        qkv_a = self.wqkv_a(x)[0] if self.fuse_wqa_wkv else None
+        q_lora, _ = self._compute_q_a(x, qkv_a)
+        weights = self.indexer.compute_weights(x, skip_scale=True)
+        return self.indexer.compute_q(q_lora, positions, weights)
+
     def _compute_q_b(
         self,
         q: torch.Tensor,
@@ -4040,6 +4047,12 @@ class DeepseekV4Model(nn.Module):
             if _is_cuda
             else None,
         )
+        if envs.SGLANG_INDEX_LAYER_AHEAD.get():
+            from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+                link_index_prediction_layers,
+            )
+
+            link_index_prediction_layers(self.layers[self.start_layer : self.end_layer])
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:

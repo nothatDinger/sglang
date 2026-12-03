@@ -89,6 +89,7 @@ from sglang.srt.utils.device import (
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.attention.dsv4.cpu_indexer import IndexPrediction
     from sglang.srt.layers.attention.dsv4.prefill_index_cache import PrefillIndexCache
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
@@ -603,6 +604,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # a mixed batch also end at a prediction boundary.
     extend_is_final_cpu: Optional[List[bool]] = None
     hisparse_prefill_caches: Optional[List[PrefillIndexCache]] = None
+    # Producer and consumer belong to the same decode forward / TBO subbatch.
+    index_prediction: Optional[IndexPrediction] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking

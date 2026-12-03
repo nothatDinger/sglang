@@ -36,6 +36,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
+from sglang.srt.layers.attention.dsv4.cpu_indexer import IndexPrediction
 from sglang.srt.layers.attention.dsv4.metadata import (
     HiSparsePrefillShard,
     NonPagedIndexerPlan,
@@ -835,7 +836,14 @@ class C4IndexerBackendMixin:
         if positions.shape[0] != num_queries:
             positions = positions[:num_queries]
 
-        if enable_multi_stream:
+        prediction = (
+            IndexPrediction.take(forward_batch, c4_indexer.layer_id)
+            if cpu_indexer is not None
+            else None
+        )
+        if prediction is not None:
+            q_indexer, weights = prediction.operands
+        elif enable_multi_stream:
             q_indexer, weights = self._forward_prepare_multi_stream(
                 x=x,
                 q_lora=q_lora,
@@ -884,14 +892,15 @@ class C4IndexerBackendMixin:
 
         if cpu_indexer is not None:
             assert hisparse_decode and raw_indices is not None
-            cpu_indexer.stage_query(
-                q_indexer,
-                weights,
-                token_to_kv_pool,
-                c4_indexer.layer_id,
-                forward_batch.req_pool_indices.numel(),
-                raw_indices.shape,
-            )
+            if prediction is None:
+                cpu_indexer.stage_query(
+                    q_indexer,
+                    weights,
+                    token_to_kv_pool,
+                    c4_indexer.layer_id,
+                    forward_batch.req_pool_indices.numel(),
+                    raw_indices.shape,
+                )
             if not skip_compressor:
                 self.forward_indexer_compressor(
                     x=x,
@@ -904,10 +913,23 @@ class C4IndexerBackendMixin:
                 fp8_dtype=FP8_DTYPE,
                 preshuffle=aiter_can_use_preshuffle_paged_mqa(),
                 weight_scale=c4_indexer.weight_scale,
+                prediction=prediction,
             )
-            # Keep the graph pool's Q and weights live across the writer segment
-            # until the CPU has consumed their copies from the transfer stream.
-            del q_indexer, weights
+            target_ref = getattr(c4_indexer, "next_index_attention", None)
+            if target_ref is not None:
+                target = target_ref()
+                pred_q, pred_weights = target.predict_index_query(x, positions)
+                cpu_indexer.predict(
+                    forward_batch,
+                    target.layer_id,
+                    pred_q,
+                    pred_weights,
+                    token_to_kv_pool,
+                    raw_indices.shape,
+                    fp8_dtype=FP8_DTYPE,
+                    preshuffle=aiter_can_use_preshuffle_paged_mqa(),
+                    weight_scale=target.indexer.weight_scale,
+                )
         else:
             try:
                 self._score_c4_indexer_on_device(

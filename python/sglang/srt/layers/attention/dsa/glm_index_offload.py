@@ -85,11 +85,7 @@ class GLMIndexKeyCache(IndexKeyCache):
         self.host_buffers = []
         self.active_batch = None
         self.active_buffer = None
-        self.scorer = None
         super().__init__(pool, index_buf_size)
-        self.first_layer = next(
-            (i for i, buf in enumerate(self.buffer) if buf.numel()), None
-        )
 
     def _allocate_buffer(self, shape):
         from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
@@ -171,33 +167,68 @@ class GLMIndexKeyCache(IndexKeyCache):
             )
             batch.take_for_scoring(self.active_layer)
 
-    def stage_decode(self, outer_pool, indexer, fb, metadata, q, weights):
+    def stage_decode(
+        self, outer_pool, indexer, fb, metadata, q, weights, prediction=None
+    ):
         ratio = self.pool.index_kpool
         slot = self._slot(outer_pool, indexer.layer_id)
-        if self.scorer is None:
-            self.scorer = CPUDecodeIndexer(
+        # Each TBO child has its own rows and may enter after a dense prefix.
+        state = getattr(fb, "_glm_decode_index", None)
+        if state is None:
+            scorer = CPUDecodeIndexer(
                 self.pool.index_page_size,
                 num_init_tokens=getattr(indexer, "num_init_tokens", 0),
                 num_local_tokens=getattr(indexer, "num_local_tokens", 0),
             )
+            state = fb._glm_decode_index = (slot, scorer)
+        first_slot, scorer = state
         rows = min(fb.out_cache_loc.numel(), fb.seq_lens.numel())
         loc = fb.out_cache_loc[:rows]
         lengths = torch.where(loc > 0, fb.seq_lens[:rows], 0)
-        if slot == self.first_layer:
+        if slot == first_slot:
             pages = metadata.get_page_table_64()
             if ratio > 1:
                 pages = build_pooled_page_table_64(pages, ratio)
             writes = torch.where((loc > 0) & (lengths % ratio == 0), loc // ratio, 0)
-            self.scorer.prepare(pages, lengths // ratio, writes)
+            scorer.prepare(pages, lengths // ratio, writes)
         out = torch.empty(
             (q.size(0), indexer.index_topk // ratio), dtype=torch.int32, device=q.device
         )
-        self.scorer.stage_query(q, weights, self, slot, lengths.numel(), out.shape)
+        if prediction is None:
+            scorer.stage_query(q, weights, self, slot, lengths.numel(), out.shape)
         return out, lengths
 
-    def finish_decode(self, out, lengths):
-        self.scorer.write_topk(
-            out, fp8_dtype=torch.float8_e4m3fn, preshuffle=False, weight_scale=1.0
+    def predict_next(self, outer_pool, indexer, fb, x, positions, out_shape):
+        target_ref = getattr(indexer, "next_index_attention", None)
+        if target_ref is None or (
+            getattr(indexer, "next_index_crosses_subbatch_split", False)
+            and getattr(fb, "can_run_tbo", False)
+        ):
+            return
+        target = target_ref()
+        q, weights = target.predict_index_query(x, positions, fb)
+        _, scorer = fb._glm_decode_index
+        scorer.predict(
+            fb,
+            target.layer_id,
+            q,
+            weights,
+            self,
+            out_shape,
+            cache_layer_id=self._slot(outer_pool, target.layer_id),
+            fp8_dtype=torch.float8_e4m3fn,
+            preshuffle=False,
+            weight_scale=1.0,
+        )
+
+    def finish_decode(self, fb, out, lengths, prediction=None):
+        _, scorer = fb._glm_decode_index
+        scorer.write_topk(
+            out,
+            fp8_dtype=torch.float8_e4m3fn,
+            preshuffle=False,
+            weight_scale=1.0,
+            prediction=prediction,
         )
         ratio = self.pool.index_kpool
         if ratio == 1:

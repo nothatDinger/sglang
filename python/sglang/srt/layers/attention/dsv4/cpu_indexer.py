@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
-from functools import cache
+import weakref
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,9 +30,65 @@ from sglang.srt.utils.nvtx_utils import (
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.glm_index_offload import GLMIndexKeyCache
+    from sglang.srt.layers.attention.dsv4.indexer import IndexerQuery
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
 logger = logging.getLogger(__name__)
+
+
+def link_index_prediction_layers(layers, *, subbatch_start=None):
+    """Link local index producers in execution order without registering child modules."""
+    previous = None
+    for layer in layers:
+        attn = layer.self_attn
+        indexer = getattr(attn, "indexer", None)
+        if indexer is None or getattr(attn, "compress_ratio", 4) != 4:
+            continue
+        if previous is not None:
+            previous.next_index_attention = weakref.ref(attn)
+            if (
+                subbatch_start is not None
+                and previous.layer_id < subbatch_start <= attn.layer_id
+            ):
+                previous.next_index_crosses_subbatch_split = True
+        previous = indexer
+
+
+@cache
+def _index_worker(device: torch.device):
+    # The native scorer already parallelizes across this rank's CPU budget.
+    # Accelerator device selection is thread-local, including pinned allocations.
+    initializer = (
+        partial(torch.get_device_module(device).set_device, device)
+        if device.type != "cpu"
+        else None
+    )
+    return ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="index-lookahead", initializer=initializer
+    )
+
+
+@dataclass
+class IndexPrediction:
+    """One decode batch's handoff from an indexed layer to its successor."""
+
+    layer_id: int
+    # Hold the projected tensors through the consumer's graph segment. In
+    # particular, graph-pool storage must not alias a later kernel during D2H.
+    operands: tuple[IndexerQuery, torch.Tensor] | None
+    fp8_dtype: torch.dtype
+    preshuffle: bool
+    weight_scale: float
+    history: Future[Callable[[torch.Event | None], torch.Tensor]] | None = None
+    has_rows: bool = False
+
+    @staticmethod
+    def take(batch, layer_id: int) -> IndexPrediction | None:
+        prediction = getattr(batch, "index_prediction", None)
+        if prediction is not None and prediction.layer_id == layer_id:
+            batch.index_prediction = None
+            return prediction
+        return None
 
 
 @cache
@@ -140,32 +200,77 @@ class CPUDecodeIndexer:
     @profile_method("c4_index.stage_query", nvtx_enabled=NVTX_FORWARD_ENABLED)
     def stage_query(
         self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        q: IndexerQuery,
         weights: torch.Tensor,
         pool: DeepSeekV4TokenToKVPool | GLMIndexKeyCache,
         layer_id: int,
         num_reqs: int,
         out_shape: tuple[int, int],
+        prediction: IndexPrediction | None = None,
     ) -> None:
         # The layer-load wait from the pool must precede the query-ready event
         # so the CPU can safely read historical pages as soon as Q arrives.
-        self.row_slice = slice(0, out_shape[0])
+        rows = slice(0, out_shape[0])
         shard = self._shard_for(out_shape[0])
         if shard is not None:
-            self.row_slice = shard.local_rows(out_shape[0])
+            rows = shard.local_rows(out_shape[0])
             out_shape = (shard.rows_per_rank(out_shape[0]), out_shape[1])
             if isinstance(q, tuple):
-                q = (q[0][self.row_slice], q[1][self.row_slice])
+                q = (q[0][rows], q[1][rows])
             else:
-                q = q[self.row_slice]
-            weights = weights[self.row_slice]
-        self.pending = _CPUIndexQuery(
+                q = q[rows]
+            weights = weights[rows]
+        pending = _CPUIndexQuery(
             q,
             weights,
             pool.get_host_index_k_buffers(layer_id),
-            self.lengths[self.row_slice.start : min(num_reqs, self.row_slice.stop)],
+            self.lengths[rows.start : min(num_reqs, rows.stop)],
             out_shape,
         )
+        if prediction is None:
+            self.row_slice, self.pending = rows, pending
+            return
+        prediction.has_rows = bool(pending.rows)
+        prediction.history = _index_worker(weights.device).submit(
+            pending.score_history,
+            self.page_table[rows],
+            page_size=self.page_size,
+            fp8_dtype=prediction.fp8_dtype,
+            preshuffle=prediction.preshuffle,
+            weight_scale=prediction.weight_scale,
+            stable_lengths=self.stable_lengths[rows],
+            num_threads=self.num_threads,
+            num_init_tokens=self.num_init_tokens,
+            num_local_tokens=self.num_local_tokens,
+        )
+
+    def predict(
+        self,
+        batch,
+        layer_id,
+        q,
+        weights,
+        pool,
+        out_shape,
+        *,
+        fp8_dtype,
+        preshuffle,
+        weight_scale,
+        cache_layer_id=None,
+    ):
+        prediction = IndexPrediction(
+            layer_id, (q, weights), fp8_dtype, preshuffle, weight_scale
+        )
+        self.stage_query(
+            q,
+            weights,
+            pool,
+            layer_id if cache_layer_id is None else cache_layer_id,
+            batch.req_pool_indices.numel(),
+            out_shape,
+            prediction,
+        )
+        batch.index_prediction = prediction
 
     def write_topk(
         self,
@@ -174,6 +279,7 @@ class CPUDecodeIndexer:
         fp8_dtype: torch.dtype,
         preshuffle: bool,
         weight_scale: float,
+        prediction: IndexPrediction | None = None,
     ) -> None:
         shard = self._shard_for(out.size(0))
         local = (
@@ -182,8 +288,14 @@ class CPUDecodeIndexer:
             else out.new_empty((shard.rows_per_rank(out.size(0)), out.size(1)))
         )
         self._write_local_topk(
-            local, fp8_dtype=fp8_dtype, preshuffle=preshuffle, weight_scale=weight_scale
+            local,
+            fp8_dtype=fp8_dtype,
+            preshuffle=preshuffle,
+            weight_scale=weight_scale,
+            prediction=prediction,
         )
+        if prediction is not None:
+            prediction.operands = None
         if shard is not None:
             # All ranks, including padding-only ranks, issue this collective
             # in the GPU segment that consumes the host TopK.
@@ -198,10 +310,15 @@ class CPUDecodeIndexer:
         fp8_dtype: torch.dtype,
         preshuffle: bool,
         weight_scale: float,
+        prediction: IndexPrediction | None = None,
     ) -> None:
-        pending, self.pending = self.pending, None
+        if prediction is None:
+            pending, self.pending = self.pending, None
+            has_rows = bool(pending.rows)
+        else:
+            has_rows = prediction.has_rows
         writes_done = None
-        if pending.rows and out.device.type != "cpu":
+        if has_rows and out.device.type != "cpu":
             # Recorded on every replay, immediately after the compressor segment
             # was launched. Recording does not block the CPU on the writer.
             writes_done = (
@@ -209,18 +326,24 @@ class CPUDecodeIndexer:
                 .current_stream(out.device)
                 .record_event()
             )
-        indices = pending.topk(
-            self.page_table[self.row_slice],
-            page_size=self.page_size,
-            fp8_dtype=fp8_dtype,
-            preshuffle=preshuffle,
-            weight_scale=weight_scale,
-            stable_lengths=self.stable_lengths[self.row_slice],
-            writes_done=writes_done,
-            num_threads=self.num_threads,
-            num_init_tokens=self.num_init_tokens,
-            num_local_tokens=self.num_local_tokens,
-        )
+        if prediction is None:
+            indices = pending.topk(
+                self.page_table[self.row_slice],
+                page_size=self.page_size,
+                fp8_dtype=fp8_dtype,
+                preshuffle=preshuffle,
+                weight_scale=weight_scale,
+                stable_lengths=self.stable_lengths[self.row_slice],
+                writes_done=writes_done,
+                num_threads=self.num_threads,
+                num_init_tokens=self.num_init_tokens,
+                num_local_tokens=self.num_local_tokens,
+            )
+        else:
+            history, prediction.history = prediction.history, None
+            assert history is not None
+            finish = history.result()
+            indices = finish(writes_done)
         # The next GPU segment consumes this buffer at its captured address.
         with forward_nvtx_range("c4_index.submit_indices"):
             out.copy_(indices, non_blocking=True)
@@ -282,7 +405,7 @@ class _CPUIndexQuery:
 
     def __init__(
         self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        q: IndexerQuery,
         weights: torch.Tensor,
         host_buffers: tuple[torch.Tensor, torch.Tensor | None],
         lengths: list[int],
@@ -323,7 +446,17 @@ class _CPUIndexQuery:
             self.weights = _copy_to_host(weights, copy_stream)
             self.query_ready = copy_stream.record_event()
 
-    def topk(
+    def topk(self, page_table, *, stable_lengths, writes_done=None, **kwargs):
+        finish = self.score_history(
+            page_table,
+            stable_lengths=stable_lengths if writes_done is not None else self.lengths,
+            writes_done=writes_done,
+            **kwargs,
+        )
+        return finish(writes_done)
+
+    @torch.no_grad()
+    def score_history(
         self,
         page_table: torch.Tensor,
         *,
@@ -336,7 +469,8 @@ class _CPUIndexQuery:
         num_threads: int = 1,
         num_init_tokens: int = 0,
         num_local_tokens: int = 0,
-    ) -> torch.Tensor:
+    ) -> Callable[[torch.Event | None], torch.Tensor]:
+        """Score ready pages and return the continuation for the real key writer."""
         result = torch.full(
             self.out_shape,
             -1,
@@ -349,7 +483,7 @@ class _CPUIndexQuery:
             if length <= topk:
                 torch.arange(length, device="cpu", out=result[row, :length])
         if not self.rows:
-            return result
+            return lambda event: result
         if self.query_ready is not None:
             with forward_nvtx_range("c4_index.wait_query"):
                 self.query_ready.synchronize()
@@ -392,26 +526,32 @@ class _CPUIndexQuery:
         # Only keep partial logits for rows encountered while the writer is busy.
         deferred = []
         for row, length in self.rows:
-            if writes_done is not None and writes_done.query():
-                writes_done = None
-            prefix = length if writes_done is None else stable_lengths[row]
+            prefix = (
+                length
+                if writes_done is not None and writes_done.query()
+                else stable_lengths[row]
+            )
             if prefix == length:
                 select(row, score_range(row, 0, length))
             else:
                 history = score_range(row, 0, prefix) if prefix else None
                 deferred.append((row, prefix, length, history))
 
-        if deferred and writes_done is not None:
-            with forward_nvtx_range("c4_index.wait_key_writes"):
-                writes_done.synchronize()
-        for row, prefix, length, history in deferred:
-            suffix = score_range(row, prefix, length)
-            select(row, suffix if history is None else torch.cat((history, suffix)))
-        return result
+        @torch.no_grad()
+        def finish(writer):
+            if deferred and writer is not None:
+                with forward_nvtx_range("c4_index.wait_key_writes"):
+                    writer.synchronize()
+            for row, prefix, length, history in deferred:
+                suffix = score_range(row, prefix, length)
+                select(row, suffix if history is None else torch.cat((history, suffix)))
+            return result
+
+        return finish
 
 
 def cpu_index_topk(
-    q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    q: IndexerQuery,
     weights: torch.Tensor,
     host_buffers: tuple[torch.Tensor, torch.Tensor | None],
     page_table: torch.Tensor,

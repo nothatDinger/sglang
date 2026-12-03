@@ -2629,6 +2629,18 @@ class DeepseekV2AttentionMLA(
         else:
             raise NotImplementedError
 
+    def predict_index_query(self, x, positions, forward_batch):
+        if isinstance(x, tuple):
+            # Fused RMSNorm/quant supplies the unquantized attention input too.
+            from sglang.srt.layers.attention.dsa.dsa_indexer import _head_gate_input
+
+            x = x[2] if len(x) == 3 else _head_gate_input(x)
+        if hasattr(self, "q_a_proj"):
+            q = self.q_a_proj(x)[0]
+        else:
+            q = self.prepare_qkv_latent(x, forward_batch)[..., : self.q_lora_rank]
+        return self.indexer.project_host_query(x, self.q_a_layernorm(q), positions)
+
     def prepare_qkv_latent(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ):
@@ -3154,6 +3166,15 @@ class DeepseekV2Model(nn.Module):
         )
 
         local_layer_ids = list(range(self.start_layer, self.end_layer))
+        if envs.SGLANG_INDEX_LAYER_AHEAD.get():
+            from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+                link_index_prediction_layers,
+            )
+
+            link_index_prediction_layers(
+                self.layers[self.start_layer : self.end_layer],
+                subbatch_start=self.first_k_dense_replace,
+            )
         self.next_full_attention_layer_id = dict(
             zip(local_layer_ids, local_layer_ids[1:])
         )

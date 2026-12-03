@@ -1,6 +1,10 @@
 """Exercise the GLM HiSparse index pool with native stores, gathers and CPU TopK."""
 
+import copy
+import weakref
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -21,6 +25,7 @@ from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
     hisparse_kpool_attention_table,
 )
+from sglang.srt.layers.attention.dsv4.cpu_indexer import link_index_prediction_layers
 from sglang.srt.layers.attention.dsv4.prefill_index_cache import request_index_caches
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
@@ -74,7 +79,7 @@ def device(request, monkeypatch):
     return device
 
 
-def make_pool(device, ratio, *, pages=7, offload=True):
+def make_pool(device, ratio, *, pages=7, offload=True, skip_last=True):
     return HiSparseDSATokenToKVPool(
         size=pages * 64 * ratio,
         page_size=64 * ratio,
@@ -89,7 +94,7 @@ def make_pool(device, ratio, *, pages=7, offload=True):
         index_kpool_compress=ratio > 1,
         enable_memory_saver=False,
         max_running_requests=4,
-        skip_topk_layers=[False, True],
+        skip_topk_layers=[False, skip_last],
         host_to_device_ratio=2,
         offload_index_k=offload,
     )
@@ -196,7 +201,7 @@ def test_chunked_prefill_and_first_decode(device, ratio, monkeypatch):
             assert not owners[0].layers and not owners[0].final_layers
         start = end
     assert host[5, 0] == 0
-    assert cache.active_buffer is None and cache.scorer is None
+    assert cache.active_buffer is None and not hasattr(fb, "_glm_decode_index")
 
     # Complete row 67 after staging Q. Both the just-written row and older
     # non-contiguous pages participate in one global selection.
@@ -217,11 +222,48 @@ def test_chunked_prefill_and_first_decode(device, ratio, monkeypatch):
     pool.set_index_k_scale_buffer(
         0, loc // ratio, key.to(FP8), torch.tensor([400.0], device=device)
     )
-    selected = cache.finish_decode(out, lengths)[0].tolist()
+    selected = cache.finish_decode(fb, out, lengths)[0].tolist()
     groups = [0, 64, 66, 67] if ratio == 1 else [62, 64, 66, 67]
     expected = [g * ratio + t for g in groups for t in range(ratio)]
     assert sorted(t for t in selected if t >= 0) == expected
     assert selected.count(-1) == ratio - 1
+
+
+def test_subbatches_start_with_their_own_index_rows(device):
+    pool = make_pool(device, 1, skip_last=False)
+    cache = pool.glm_index_cache
+    layers = []
+    for layer_id in range(2):
+        attention = torch.nn.Module()
+        attention.layer_id = layer_id
+        attention.indexer = SimpleNamespace(layer_id=layer_id, index_topk=2)
+        layers.append(SimpleNamespace(self_attn=attention))
+    link_index_prediction_layers(layers, subbatch_start=1)
+    source, target = (layer.self_attn for layer in layers)
+    target.predict_index_query = Mock()
+    cache.predict_next(
+        pool, source.indexer, SimpleNamespace(can_run_tbo=True), None, None, (2, 2)
+    )
+    target.predict_index_query.assert_not_called()
+
+    q = torch.zeros((1, 1, 128), device=device).to(FP8)
+    weights = torch.ones((1, 1), device=device)
+    children = []
+    for page, length in [(3, 2), (5, 1)]:
+        table = torch.tensor([[page]], dtype=torch.int32, device=device)
+        metadata = SimpleNamespace(get_page_table_64=lambda: table)
+        fb = SimpleNamespace(
+            seq_lens=table.new_tensor([length]),
+            out_cache_loc=table.new_tensor([page * 64 + length - 1]),
+        )
+        out, lengths = cache.stage_decode(
+            pool, target.indexer, fb, metadata, q, weights
+        )
+        children.append((fb, out, lengths))
+    assert [cache.finish_decode(*child).tolist() for child in children] == [
+        [[0, 1]],
+        [[0, -1]],
+    ]
 
 
 def test_flash_full_width_and_ragged_tail(device):
@@ -255,7 +297,7 @@ def test_flash_full_width_and_ragged_tail(device):
             q.to(FP8),
             torch.ones(6, 1, device=device),
         )
-    result = cache.finish_decode(out, valid_lens).cpu()
+    result = cache.finish_decode(fb, out, valid_lens).cpu()
     assert result.shape == (6, 2051)
     for row, length in enumerate(lengths.tolist()):
         selected = result[row].tolist()
@@ -330,12 +372,16 @@ def test_offload_switch_controls_budget_and_graph(name, arch, ratio):
 
 
 @pytest.mark.parametrize("ratio", [1, 4])
-def test_decode_entrypoint_with_live_key_updates(device, ratio, monkeypatch):
+@pytest.mark.parametrize("layer_ahead", [False, True])
+def test_decode_entrypoint_with_live_key_updates(
+    device, ratio, layer_ahead, monkeypatch
+):
     from sglang.kernels.ops.quantization import act_quant_triton
+    from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
-    # Supply already-projected Q and K so the real indexer entry points, writer,
-    # KPool gate/APE/tail kernel, CPU selector and graph can run without weights.
-    pool = make_pool(device, ratio)
+    # Use small projections to exercise the indexer entry points, writer,
+    # KPool gate/APE/tail kernel, CPU selector and graph without a checkpoint.
+    pool = make_pool(device, ratio, skip_last=not layer_ahead)
     fb = SimpleNamespace(
         forward_mode=ForwardMode.DECODE,
         req_pool_indices=torch.tensor([1], device=device),
@@ -371,20 +417,49 @@ def test_decode_entrypoint_with_live_key_updates(device, ratio, monkeypatch):
         )
         index.index_kpool_compress_ape = torch.zeros(4, 128, device=device)
         index.index_kpool_compress_ape[0] = 8
-        index._get_q_k_bf16 = lambda *args: (q, x, None, None)
+        index._get_q_k_bf16 = lambda latent, hidden, *args: (q, hidden, None, None)
         index._resolve_head_gate_weights = lambda *args: weights
     else:
         index.use_dsa_indexer_fusion = False
         index.weights_proj = SimpleNamespace(set_lora=False)
-        index._get_q_k_bf16 = lambda *args: (q, x, None)
+        index._get_q_k_bf16 = lambda latent, hidden, *args: (q, hidden, None)
         index._quantize_query = lambda q, fn: fn(q)
         index._get_logits_head_gate = lambda *args: weights
     pos = torch.zeros(1, dtype=torch.int64, device=device)
     result = torch.empty((1, 2 * ratio - 1), dtype=torch.int32, device=device)
+    if layer_ahead:
+        source_x = torch.zeros_like(x)
+        source_x[:, 0] = 1
+        target = torch.nn.Module()
+        target.layer_id = 1
+        target.q_a_proj = lambda hidden: (2 * hidden, None)
+        target.q_a_layernorm = torch.nn.Identity()
+        target.indexer = copy.deepcopy(index)
+        target.indexer.layer_id = 1
+        target.indexer.n_heads, target.indexer.head_dim = 1, 128
+        target.indexer.wq_b = lambda latent: (latent, None)
+        target.indexer.skip_rope = True
+        if ratio == 4:
+            monkeypatch.setattr(module, "rotate_activation", lambda query: query)
+        else:
+            target.indexer.use_aiter_fused_fp8_writer = False
+            target.indexer.apply_hadamard = False
+        target.indexer._get_k_bf16 = lambda hidden, positions: hidden
+        target.indexer._get_q_k_bf16 = Mock(
+            side_effect=AssertionError("rescored real Q")
+        )
+        target.predict_index_query = partial(
+            DeepseekV2AttentionMLA.predict_index_query, target
+        )
+        index.next_index_attention = weakref.ref(target)
 
     def step():
         model_pos = pos.expand(3, -1) if ratio == 4 else pos
-        result.copy_(index.forward_cuda(x, q, model_pos, fb, 0))
+        if layer_ahead:
+            index.forward_cuda(source_x, q, model_pos, fb, 0)
+            result.copy_(target.indexer.forward_cuda(x, q, model_pos, fb, 1))
+        else:
+            result.copy_(index.forward_cuda(x, q, model_pos, fb, 0))
 
     def inputs(length, value):
         x[:, 0].fill_(value)

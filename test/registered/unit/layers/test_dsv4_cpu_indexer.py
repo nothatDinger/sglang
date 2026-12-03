@@ -1,5 +1,6 @@
 import unittest
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -11,11 +12,13 @@ from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+    IndexPrediction,
     _cpu_kernel,
     _CPUIndexQuery,
     _dequantize_query,
     _value_table,
     cpu_index_topk,
+    link_index_prediction_layers,
 )
 from sglang.srt.layers.attention.dsv4.indexer import FP8_DTYPE, C4IndexerBackendMixin
 from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
@@ -43,6 +46,104 @@ register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 
 class TestC4CPUIndexer(unittest.TestCase):
+    def test_predict_next_csa_skips_hca_and_scores_live_target_keys(self):
+        from sglang.srt.models.deepseek_v4 import MQALayer
+
+        # Two nonadjacent CSA layers, with a real first-layer Q and a
+        # different predicted query for the target. Row 64 is written late.
+        layers = []
+        for layer_id, ratio in enumerate([0, 4, 128, 128, 4]):
+            attention = torch.nn.Module()
+            attention.layer_id, attention.compress_ratio = layer_id, ratio
+            attention.indexer = (
+                SimpleNamespace(
+                    layer_id=layer_id,
+                    use_fp4_indexer=False,
+                    weight_scale=1.0,
+                    compressor=object(),
+                )
+                if ratio == 4
+                else None
+            )
+            layers.append(SimpleNamespace(self_attn=attention))
+        link_index_prediction_layers(layers)
+        source, target = layers[1].self_attn, layers[4].self_attn
+        self.assertIs(source.indexer.next_index_attention(), target)
+        self.assertFalse(hasattr(target.indexer, "next_index_attention"))
+
+        q = torch.zeros(1, 1, 128).to(FP8_DTYPE)
+        q[..., 0] = 1
+        predicted_q = torch.zeros_like(q)
+        predicted_q[..., 1] = 1
+        weights = torch.ones(1, 1)
+        target.fuse_wqa_wkv = True
+        target.q_lora_rank = 1
+        target.wqkv_a = lambda x: (torch.cat((2 * x, 23 * x), dim=-1), None)
+        target._normalize_q_lora = lambda q: (q, q)
+        target._compute_q_a = partial(MQALayer._compute_q_a, target)
+        target.indexer.compute_weights = Mock(return_value=weights)
+        target.indexer.compute_q = Mock(return_value=(predicted_q, weights))
+        target.predict_index_query = partial(MQALayer.predict_index_query, target)
+        table = torch.tensor([[1, 2]], dtype=torch.int32)
+        meta = PagedIndexerMetadata(
+            256,
+            64,
+            table,
+            torch.tensor([65]),
+            True,
+            cpu_decode=True,
+            cpu_write_locs=torch.tensor([128]),
+        )
+        buffers = {i: torch.zeros(3, 64 * 132, dtype=torch.uint8) for i in (1, 4)}
+        for buf in buffers.values():
+            buf[:, 64 * 128 :].view(torch.float32).fill_(1)
+        keys = buffers[4][:, : 64 * 128].view(FP8_DTYPE).view(3, 64, 128)
+        keys[1, 3, 1], keys[1, 11, 0] = 8, 12
+        raw = torch.empty(1, 2, dtype=torch.int32)
+        positions = torch.tensor([259])
+        backend = C4IndexerBackendMixin()
+        backend.forward_metadata = SimpleNamespace(
+            indexer_metadata=meta,
+            core_metadata=SimpleNamespace(
+                positions=positions,
+                c4_sparse_page_indices=raw,
+                c4_sparse_raw_indices=raw,
+            ),
+        )
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_mapping={i: DeepSeekV4LayerItem(4, n) for n, i in enumerate(buffers)},
+            get_host_index_k_buffers=lambda layer_id: (buffers[layer_id], None),
+        )
+        backend.hisparse_coordinator = Mock()
+        backend.hisparse_coordinator.swap_in_selected_pages.return_value = raw
+        backend._forward_prepare_normal = Mock(return_value=(q, weights))
+
+        def write_key(x, layer_id, **_):
+            if layer_id == target.layer_id:
+                keys[2, 0, 1] = x.item()
+
+        backend.forward_indexer_compressor = Mock(side_effect=write_key)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, req_pool_indices=torch.tensor([0])
+        )
+        source_x, target_x = torch.tensor([[1.0]]), torch.tensor([[16.0]])
+        backend.forward_c4_indexer(source_x, q, source.indexer, batch)
+        target.indexer.compute_weights.assert_called_once_with(
+            source_x, skip_scale=True
+        )
+        target.indexer.compute_q.assert_called_once_with(
+            2 * source_x, positions, weights
+        )
+        self.assertIsNone(IndexPrediction.take(batch, 2))
+        # Waiting here proves the worker can finish scoring history before
+        # the target layer even enqueues its compressor.
+        batch.index_prediction.history.result(timeout=60)
+        backend.forward_c4_indexer(target_x, q, target.indexer, batch)
+        self.assertEqual(set(raw[0].tolist()), {3, 64})
+        self.assertEqual(backend._forward_prepare_normal.call_count, 1)
+        self.assertEqual(backend.forward_indexer_compressor.call_count, 2)
+        self.assertIsNone(batch.index_prediction)
+
     def test_graph_resolution_for_hisparse_flash(self):
         arch = "DeepseekV4ForCausalLM"
         for (
@@ -500,6 +601,11 @@ class TestC4CPUIndexer(unittest.TestCase):
         self.assertEqual(use_stream.call_args_list, [call(kv), call(compressor)])
 
     def test_cpu_topk_uses_live_inputs_on_each_replay(self):
+        for layer_ahead in (False, True):
+            with self.subTest(layer_ahead=layer_ahead):
+                self._check_live_inputs_on_replay(layer_ahead)
+
+    def _check_live_inputs_on_replay(self, layer_ahead):
         table = torch.full((2, 2), -1, dtype=torch.int32)
         lengths = torch.zeros(2, dtype=torch.int32)
         write_locs = torch.zeros(1, dtype=torch.int64)
@@ -536,14 +642,30 @@ class TestC4CPUIndexer(unittest.TestCase):
                 cpu_decode=True,
                 cpu_write_locs=write_locs,
             )
+            batch = SimpleNamespace(req_pool_indices=torch.arange(2))
             for layer, out in enumerate(outs):
-                meta.cpu_indexer.stage_query(q, weights, pool, layer, 2, out.shape)
+                prediction = IndexPrediction.take(batch, layer)
+                if prediction is None:
+                    meta.cpu_indexer.stage_query(q, weights, pool, layer, 2, out.shape)
                 meta.cpu_indexer.write_topk(
                     out,
                     fp8_dtype=FP8_DTYPE,
                     preshuffle=False,
                     weight_scale=1,
+                    prediction=prediction,
                 )
+                if layer_ahead and layer == 0:
+                    meta.cpu_indexer.predict(
+                        batch,
+                        1,
+                        q,
+                        weights,
+                        pool,
+                        out.shape,
+                        fp8_dtype=FP8_DTYPE,
+                        preshuffle=False,
+                        weight_scale=1,
+                    )
         recorder.end_current_segment()
         self.assertEqual(
             len(graph._break_fns), 5

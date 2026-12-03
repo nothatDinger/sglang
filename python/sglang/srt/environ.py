@@ -2214,6 +2214,8 @@ class Envs:
     # Auto for GLM-5.3 checkpoints. An explicit value also identifies renamed
     # local checkpoints sharing GlmMoeDsaForCausalLM with earlier GLM models.
     SGLANG_GLM_INDEX_OFFLOAD = EnvBool(None)
+    # Predict the next indexed layer's decode TopK from this layer's attention input.
+    SGLANG_INDEX_LAYER_AHEAD = EnvBool(False)
     # OpenMP threads per rank for HiSparse C4 decode scoring. Zero divides the
     # available CPU budget among this node's model workers.
     SGLANG_DSV4_CPU_INDEXER_THREADS = EnvInt(0)

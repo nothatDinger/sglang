@@ -265,6 +265,18 @@ def _make_eager_idle_topk_result(
     )
 
 
+def _project_index_q_with_rope(indexer, q_lora, positions):
+    q = indexer.wq_b(q_lora)[0].view(-1, indexer.n_heads, indexer.head_dim)
+    if not indexer.skip_rope and indexer.rope_head_dim:
+        q_rope = q[..., : indexer.rope_head_dim]
+        # The rotary kernel can write both arguments in place.
+        rotated, _ = indexer.rotary_emb(
+            positions, q_rope, torch.empty_like(q_rope[:, 0])
+        )
+        q_rope.copy_(rotated)
+    return q
+
+
 def _head_gate_input(x):
     if not isinstance(x, tuple):
         return x
@@ -2572,21 +2584,55 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             use_cuda_graph,
         )
 
+    def _quantize_host_query(self, q, x, act_quant):
+        q, scale = self._quantize_query(q, act_quant)
+        gate_x = _head_gate_input(x)
+        if getattr(self.weights_proj, "set_lora", False):
+            gates = self.weights_proj(gate_x)[0].float() * self.n_heads**-0.5
+            weights = self._apply_q_scale_and_softmax_scale(gates, scale)
+        else:
+            weights = self._get_logits_head_gate(gate_x, scale)
+        return q, weights
+
+    def project_host_query(self, x, q_lora, positions):
+        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+
+        if self.use_dsa_indexer_fusion:
+            _, gates = self._fused_k_weights(x)
+            q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
+            return self._fused_q_quant(q, gates, positions)
+        q = self._maybe_rotate(_project_index_q_with_rope(self, q_lora, positions))
+        return self._quantize_host_query(q, x, act_quant)
+
     def _decode_host_index(
         self, cache, pool, x, q_lora, positions, fb, layer_id, return_indices
     ):
         from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+        from sglang.srt.layers.attention.dsv4.cpu_indexer import IndexPrediction
 
         metadata = get_attn_backend().get_indexer_metadata(layer_id, fb)
         if metadata is None:
             return None
+        prediction = IndexPrediction.take(fb, layer_id)
+        if prediction is not None:
+            q, weights = prediction.operands
         if self.use_dsa_indexer_fusion:
             key, gates = self._fused_k_weights(x)
-            if return_indices:
+            if return_indices and prediction is None:
                 q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
                 q, weights = self._fused_q_quant(q, gates, positions)
-                out, lengths = cache.stage_decode(pool, self, fb, metadata, q, weights)
-            loc = fb.out_cache_loc[: key.size(0)]
+        elif prediction is not None:
+            key = self._get_k_bf16(x, positions)
+        else:
+            q, key, _ = self._get_q_k_bf16(q_lora, x, positions, False, fb)
+            if return_indices:
+                q, weights = self._quantize_host_query(q, x, act_quant)
+        if return_indices:
+            out, lengths = cache.stage_decode(
+                pool, self, fb, metadata, q, weights, prediction
+            )
+        loc = fb.out_cache_loc[: key.size(0)]
+        if self.use_dsa_indexer_fusion:
             self._fused_k_prepare_and_store(
                 key[: loc.numel()],
                 positions[..., : loc.numel()],
@@ -2596,23 +2642,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 out_cache_loc=loc,
             )
         else:
-            q, key, _ = self._get_q_k_bf16(q_lora, x, positions, False, fb)
-            if return_indices:
-                q, scale = self._quantize_query(q, act_quant)
-                gate_x = _head_gate_input(x)
-                if getattr(self.weights_proj, "set_lora", False):
-                    gates = self.weights_proj(gate_x)[0].float() * self.n_heads**-0.5
-                    weights = self._apply_q_scale_and_softmax_scale(gates, scale)
-                else:
-                    weights = self._get_logits_head_gate(gate_x, scale)
-                out, lengths = cache.stage_decode(pool, self, fb, metadata, q, weights)
-            loc = fb.out_cache_loc[: key.size(0)]
             self._store_index_k_cache(
                 fb, layer_id, key[: loc.numel()], act_quant=act_quant, out_cache_loc=loc
             )
         if not return_indices:
             return None
-        result = cache.finish_decode(out, lengths)
+        result = cache.finish_decode(fb, out, lengths, prediction)
+        cache.predict_next(pool, self, fb, x, positions, out.shape)
         return maybe_capture_indexer_topk(
             layer_id, _broadcast_indexer_topk_from_rank0(result)
         )

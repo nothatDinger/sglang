@@ -16,6 +16,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsv4 import indexer as c4
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     CPUDecodeIndexer,
+    IndexPrediction,
     cpu_index_topk,
 )
 from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
@@ -58,11 +59,19 @@ def _check_rank(rank, device, indexer):
             device_table = table[:rows].to(device)
             lens = torch.full((rows,), 517, dtype=torch.int32, device=device)
             out = torch.empty((rows, 4), dtype=torch.int32, device=device)
+            predicted = torch.empty_like(out)
+            batch = SimpleNamespace(req_pool_indices=torch.arange(rows, device=device))
 
             def step():
-                indexer.prepare(device_table, lens.clone(), None)
+                indexer.prepare(device_table, lens.clone(), device_table.new_empty(0))
                 indexer.stage_query(device_q, device_weights, pool, 0, rows, out.shape)
                 indexer.write_topk(out, **opts)
+                indexer.predict(
+                    batch, 1, device_q, device_weights, pool, out.shape, **opts
+                )
+                indexer.write_topk(
+                    predicted, prediction=IndexPrediction.take(batch, 1), **opts
+                )
 
             step()
             per_rank = (rows + 1) // 2
@@ -85,6 +94,7 @@ def _check_rank(rank, device, indexer):
                     q, weights, buffers, table, lengths, out.shape, page_size=64, **opts
                 )
                 torch.testing.assert_close(out.cpu(), expected)
+                torch.testing.assert_close(predicted.cpu(), expected)
 
 
 def _check_prefill_rank(rank, device, batch_sizes=(512, 513)):

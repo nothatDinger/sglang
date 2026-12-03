@@ -12,6 +12,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
+    _project_index_q_with_rope,
     rotate_activation,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
@@ -274,6 +275,13 @@ class IndexerKPool(MultiPlatformOp):
         if head_weights is not None:
             return self._apply_q_scale_and_softmax_scale(head_weights, q_scale)
         return self._get_logits_head_gate(x, q_scale)
+
+    def project_host_query(self, x, q_lora, positions):
+        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+
+        query = rotate_activation(_project_index_q_with_rope(self, q_lora, positions))
+        q, scale = act_quant(query, self.block_size, self.scale_fmt)
+        return q, self._resolve_head_gate_weights(x, scale, None)
 
     def _can_overlap_prefill(
         self,
@@ -735,7 +743,7 @@ class IndexerKPool(MultiPlatformOp):
         )
 
         if not self.skip_rope:
-            _, k_rope = self.rotary_emb(positions, k_rope, k_rope)
+            _, k_rope = self.rotary_emb(positions, torch.empty_like(k_rope), k_rope)
             key[..., : self.rope_head_dim] = k_rope
         return key
 
@@ -1792,14 +1800,22 @@ class IndexerKPool(MultiPlatformOp):
             )
 
         if cache is not None and mode.is_decode():
+            from sglang.srt.layers.attention.dsv4.cpu_indexer import IndexPrediction
+
             # Submit Q to the CPU before enqueueing the update of this step's
             # group and tail. The CPU reads stable pages while the writer runs.
-            query, key, _, _ = self._get_q_k_bf16(
-                q_lora, x, positions, False, forward_batch
-            )
+            prediction = IndexPrediction.take(forward_batch, layer_id)
+            if prediction is not None:
+                q_fp8, weights = prediction.operands
+                key = self._get_k_bf16(x, positions)
+            else:
+                query, key, _, _ = self._get_q_k_bf16(
+                    q_lora, x, positions, False, forward_batch
+                )
+                if return_indices:
+                    q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                    weights = self._resolve_head_gate_weights(x, q_scale, None)
             if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, None)
                 out, lengths = cache.stage_decode(
                     get_token_to_kv_pool(),
                     self,
@@ -1807,6 +1823,7 @@ class IndexerKPool(MultiPlatformOp):
                     metadata,
                     q_fp8,
                     weights,
+                    prediction,
                 )
             # M-RoPE coordinates can have three axes. Group boundaries use
             # the request's logical token position, including graph padding.
@@ -1824,7 +1841,13 @@ class IndexerKPool(MultiPlatformOp):
                 layer_id,
                 metadata,
             )
-            return cache.finish_decode(out, lengths) if return_indices else None
+            if not return_indices:
+                return None
+            result = cache.finish_decode(forward_batch, out, lengths, prediction)
+            cache.predict_next(
+                get_token_to_kv_pool(), self, forward_batch, x, positions, out.shape
+            )
+            return result
 
         precompute_compress_gate = (
             self.index_kpool > 1
