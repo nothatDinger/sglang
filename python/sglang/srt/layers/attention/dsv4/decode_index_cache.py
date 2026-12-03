@@ -61,13 +61,21 @@ class DecodeIndexCache:
         pool: DeepSeekV4TokenToKVPool,
         page_table: torch.Tensor,
         lengths: torch.Tensor,
+        *,
+        lengths_in_full_tokens: bool = False,
     ) -> None:
-        # Fork after this step's metadata and prior host writes are visible.
-        # The first CSA waits on slot zero alone, while slot one is loading.
+        # The batch page table is a snapshot of req_to_token. Fork as soon as
+        # it is ready so packing and the initial loads overlap attention planning.
         self.stream.wait_stream(self.module.current_stream(self.device))
         with self.module.stream(self.stream):
             collect_index_pages(
-                page_table, lengths, self.page_size, self.seen, self.pages, self.count
+                page_table,
+                lengths,
+                self.page_size,
+                self.seen,
+                self.pages,
+                self.count,
+                length_divisor=4 if lengths_in_full_tokens else 1,
             )
             for layer in range(len(self.slots)):
                 self._prefetch(pool, layer)

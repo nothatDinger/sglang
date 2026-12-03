@@ -467,7 +467,8 @@ class TestC4CPUIndexer(unittest.TestCase):
                 submitted.reset_mock()
                 capture.return_value = capturer
                 keys[2, slot, 0] = 4
-                backend._prepare_decode_index_cache(meta)
+                meta.decode_index = backend._get_decode_index_cache(batch.forward_mode)
+                meta.decode_index.start_step(pool, table, lengths)
                 backend.forward_c4_indexer(
                     torch.empty(2, 1), torch.empty(2, 1), indexer, batch
                 )
@@ -718,19 +719,25 @@ class TestC4CPUIndexer(unittest.TestCase):
         backend._forward_prepare_normal = prepare
 
         def step():
+            page_table = table.clone()
+            staging = backend._get_decode_index_cache(batch.forward_mode)
+            staging.start_step(
+                backend.token_to_kv_pool,
+                page_table,
+                seq_lens,
+                lengths_in_full_tokens=True,
+            )
             backend.forward_metadata = SimpleNamespace(
                 core_metadata=core,
                 indexer_metadata=PagedIndexerMetadata(
                     256,
                     64,
-                    table.clone(),
+                    page_table,
                     seq_lens // 4,
                     False,
                 ),
             )
-            backend._prepare_decode_index_cache(
-                backend.forward_metadata.indexer_metadata
-            )
+            backend.forward_metadata.indexer_metadata.decode_index = staging
             for layer in range(3):
                 indexer = SimpleNamespace(
                     use_fp4_indexer=False,

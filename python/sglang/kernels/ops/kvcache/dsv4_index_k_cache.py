@@ -131,12 +131,14 @@ def _collect_index_pages(
     col_stride,
     len_stride,
     PAGE: tl.constexpr,
+    LENGTH_DIVISOR: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     length = tl.load(lengths + req * len_stride)
-    visible = (cols < columns) & (cols * PAGE < length)
+    # A partial group of four full tokens has no compressed index row yet.
+    visible = (cols < columns) & (cols * PAGE < length // LENGTH_DIVISOR)
     ids = tl.load(table + req * row_stride + cols * col_stride, visible, other=-1)
     valid = (ids >= 0) & (ids < capacity)
     # A shared prefix appears only once in the transfer list. Padding and
@@ -149,8 +151,10 @@ def _collect_index_pages(
     tl.store(pages + destinations, ids, mask=take)
 
 
-def collect_index_pages(table, lengths, page_size, seen, pages, count):
-    """Build the unique physical page list once per decode step, on device."""
+def collect_index_pages(
+    table, lengths, page_size, seen, pages, count, *, length_divisor=1
+):
+    """Collect visible physical pages using the supplied length units."""
     seen.zero_()
     count.zero_()
     if table.numel():
@@ -168,6 +172,7 @@ def collect_index_pages(table, lengths, page_size, seen, pages, count):
             *table.stride(),
             lengths.stride(0),
             page_size,
+            length_divisor,
             64,
         )
 

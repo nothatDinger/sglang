@@ -127,6 +127,7 @@ if TYPE_CHECKING:
         FP4RowgroupDecodeWorkspace,
         FP4RowgroupPrefillWorkspace,
     )
+    from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -1594,7 +1595,10 @@ class DeepseekV4HipRadixBackend(
         )
 
     def make_forward_metadata_from_raw_decode(
-        self, raw_metadata: DSV4RawDecodeMetadata
+        self,
+        raw_metadata: DSV4RawDecodeMetadata,
+        *,
+        decode_index: Optional[DecodeIndexCache] = None,
     ) -> DSV4Metadata:
         req_pool_indices = raw_metadata.req_pool_indices
         seq_lens = raw_metadata.seq_lens
@@ -1612,13 +1616,13 @@ class DeepseekV4HipRadixBackend(
             max_seq_len=self.max_kv_len,
             out_loc=out_cache_loc,
             need_compress=need_compress,
+            decode_index=decode_index if need_compress and self.has_c4 else None,
         )
         self._attach_unified_kv_decode_streams(core_attn_metadata, req_pool_indices)
-        indexer_metadata = (
-            self.init_forward_metadata_indexer(core_attn_metadata)
-            if need_compress and self.has_c4
-            else None
-        )
+        indexer_metadata = None
+        if need_compress and self.has_c4:
+            indexer_metadata = self.init_forward_metadata_indexer(core_attn_metadata)
+            indexer_metadata.decode_index = decode_index
         low_ratio_indexer_metadata = self._init_low_ratio_indexer_metadata(
             core_attn_metadata, is_prefill=False
         )
@@ -1694,9 +1698,8 @@ class DeepseekV4HipRadixBackend(
         elif isinstance(self.forward_metadata, DSV4RawDecodeMetadata):
             self.forward_metadata = self.make_forward_metadata_from_raw_decode(
                 raw_metadata=self.forward_metadata,
+                decode_index=self._get_decode_index_cache(forward_batch.forward_mode),
             )
-            if forward_batch.forward_mode.is_decode():
-                self._prepare_decode_index_cache(self.forward_metadata.indexer_metadata)
         elif isinstance(self.forward_metadata, DSV4RawDSparkDraftMetadata):
             raw = self.forward_metadata
             # Graph path only: the page table is sized for the capture maximum.
@@ -3572,6 +3575,7 @@ class DeepseekV4HipRadixBackend(
         dspark_block_size: Optional[int] = None,
         swa_replay_start: Optional[torch.Tensor] = None,
         num_groups: Optional[int] = None,
+        decode_index: Optional[DecodeIndexCache] = None,
     ) -> DSV4AttnMetadata:
         """swa_replay_start floors every row's window at that absolute position."""
         seq_lens_casual = seq_lens_casual.to(torch.int32)
@@ -3645,6 +3649,13 @@ class DeepseekV4HipRadixBackend(
         page_table = page_table_from_req_to_token(
             req_to_token, req_pool_indices_repeated, max_seq_len, self.page_size
         )
+        if decode_index is not None:
+            decode_index.start_step(
+                self.token_to_kv_pool,
+                page_table,
+                seq_lens_casual,
+                lengths_in_full_tokens=True,
+            )
 
         core_attn_metadata = DSV4AttnMetadata(
             page_size=self.page_size,

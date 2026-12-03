@@ -10,6 +10,7 @@ import pytest
 import torch
 from triton.runtime.interpreter import InterpretedFunction
 
+from sglang.kernels.ops.attention.dsv4 import metadata_kernel
 from sglang.kernels.ops.kvcache import dsv4_index_k_cache as copy_kernel
 from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
 from sglang.srt.layers.attention.dsv4.compressor_v2 import CompressorBackendMixin
@@ -52,6 +53,13 @@ def device(request):
                 copy_kernel,
                 "_load_index_pages",
                 InterpretedFunction(copy_kernel._load_index_pages.fn),
+            ),
+            patch.object(
+                metadata_kernel,
+                "_init_compressed_attn_metadata_kernel",
+                InterpretedFunction(
+                    metadata_kernel._init_compressed_attn_metadata_kernel.fn
+                ),
             ),
         ):
             yield torch.device("cpu")
@@ -380,6 +388,88 @@ def test_compressor_appends_to_the_scoring_buffer_and_updates_host(device):
             staging.start_step(pool, table, table.new_tensor([3]))
 
 
+def test_tail_layer_writes_survive_three_steps_without_compression(device):
+    layers = [IndexFixture(device) for _ in range(3)]
+    staging = DecodeIndexCache([f.mapped for f in layers], 64)
+    backend = CompressorBackendMixin()
+    pool = Mock(offload_c4_indexer=True, uniform_fp8=False)
+    pool.sources_by_ratio = {4: [1, 3, 5]}
+    pool.layer_mapping = {
+        layer_id: SimpleNamespace(compress_layer_id=i)
+        for i, layer_id in enumerate(pool.sources_by_ratio[4])
+    }
+    pool.get_index_k_page_size.return_value = 64
+    backend.token_to_kv_pool = pool
+    backend.enable_deepseek_v4_fp4_indexer = False
+    compressor = Mock(is_in_indexer=True, ratio=4)
+    compressor.compute_kv_score.side_effect = lambda x, _: x
+    batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    core = SimpleNamespace()
+    backend.forward_metadata = SimpleNamespace(
+        core_metadata=core,
+        indexer_metadata=SimpleNamespace(prefill_index=None, decode_index=staging),
+    )
+
+    def store(kv_cache, out_loc, kv_score_input, **_):
+        valid = out_loc > 0
+        layers[0].write((kv_cache,), out_loc[valid], kv_score_input[valid])
+
+    backend._forward_compress_all_in_one = store
+    table = torch.tensor([[7]], device=device, dtype=torch.int32)
+    for length in (4, 5, 6, 7):
+        seq = table.new_tensor([length])
+        locs = table.new_tensor([7 * 256 + length - 1])
+        core.c4_out_loc = metadata_kernel.init_compression_metadata(
+            seq, seq - 1, locs, compute_page_indices=False
+        )[0]
+        staging.start_step(pool, table, seq, lengths_in_full_tokens=True)
+        for i, layer_id in enumerate(pool.sources_by_ratio[4]):
+            backend.forward_indexer_compressor(
+                seq + layer_id, batch, layer_id, compressor
+            )
+            staging.release(pool, i)
+
+    if device.type != "cpu":
+        torch.get_device_module(device).current_stream(device).synchronize()
+    for f, layer_id in zip(layers, pool.sources_by_ratio[4]):
+        expected = tuple(torch.zeros_like(b) for b in f.host)
+        f.write(expected, torch.tensor([7 * 64]), torch.tensor([4 + layer_id]))
+        for actual, want in zip(f.host, expected):
+            torch.testing.assert_close(actual, want)
+
+
+def test_prefill_reusing_physical_page_is_visible_to_next_decode(device):
+    f = IndexFixture(device)
+    staging = DecodeIndexCache([f.mapped], f.page)
+    pool = SimpleNamespace(sources_by_ratio={4: [3]}, wait_layer_transfer=Mock())
+    table = torch.tensor([[f.physical[0][0]]], device=device, dtype=torch.int32)
+    lengths = table.new_tensor([5])
+    staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
+    staging.acquire(0)  # Old request's page contains zeros.
+    staging.release(pool, 0)
+
+    module = torch.get_device_module(device)
+    forward = module.current_stream(device)
+    producer = module.Stream()
+    producer.wait_stream(forward)
+    with module.stream(producer):
+        batch = f.batch([0], [4], [4], [True])
+        mirror = batch.begin_layer(f.layer, f.mapped)
+        f.write(mirror, batch.out_loc[-1:], batch.host_out_loc[-1:])
+        batch.publish(f.layer, f.mapped, fp4=False, preshuffle=False)
+        batch.take_for_scoring(f.layer)
+        batch.finish_layer(f.layer)  # Joins the actual backup event on this stream.
+    forward.wait_stream(producer)  # MQALayer's join of the indexer stream.
+    staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
+    actual = f.rows(staging.acquire(0), batch.host_out_loc[-1:])
+    staging.release(pool, 0)
+    expected = tuple(torch.zeros_like(b) for b in f.host)
+    loc = torch.tensor([f.physical[0][0] * f.page])
+    f.write(expected, loc, loc)
+    for got, want in zip(actual, f.rows(expected, loc)):
+        torch.testing.assert_close(got, want)
+
+
 @pytest.mark.parametrize(
     "fp4,shuffle,split",
     [
@@ -400,13 +490,13 @@ def test_decode_stages_only_live_pages_and_reuses_two_slots(
     table = torch.tensor(
         [[7, 2, -1], [7, 12, 10], [4, -1, -1]], dtype=torch.int32, device=device
     )
-    lengths = table.new_tensor([65, 64, 0])
+    lengths = table.new_tensor([260, 259, 3])
     # Page 7 is shared. The tail of each row can contain valid but unrelated
     # page IDs. Only pages 2 and 7 may transfer this step.
     for i, f in enumerate(layers):
         for buf in f.mapped:
             buf.view(torch.uint8).fill_(i + 1)
-    staging.start_step(pool, table, lengths)
+    staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
     assert pool.wait_layer_transfer.call_args_list == [call(2), call(5)]
 
     loc = table.new_tensor([2 * 64, 0])
@@ -435,8 +525,8 @@ def test_decode_stages_only_live_pages_and_reuses_two_slots(
 
     # A new batch reuses physical page 12 and sees its own live host contents.
     table[0, 0] = 12
-    lengths.copy_(lengths.new_tensor([1, 0, 0]))
-    staging.start_step(pool, table, lengths)
+    lengths.copy_(lengths.new_tensor([4, 0, 0]))
+    staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
     for layer, f in enumerate(layers):
         slot = staging.acquire(layer)
         assert torch.all(slot[0][12].view(torch.uint8) == layer + 1)

@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsv4.compressor_v2 import (
         CompressorBackendMixin,
     )
+    from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
     from sglang.srt.layers.quantization import QuantizationConfig
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -921,17 +922,15 @@ class C4IndexerBackendMixin:
             ].compress_layer_id
             indexer_capturer.capture(compress_layer_id, raw_indices)
 
-    def _prepare_decode_index_cache(
-        self, metadata: Optional[PagedIndexerMetadata]
-    ) -> None:
+    def _get_decode_index_cache(self, mode: ForwardMode) -> Optional[DecodeIndexCache]:
         pool = self.token_to_kv_pool
-        if metadata is not None and pool.offload_c4_indexer:
-            staging = pool.c4_indexer_kv_pool.decode_index
-            if staging is not None:  # PP stages can own zero CSA layers.
-                metadata.decode_index = staging
-                staging.start_step(
-                    pool, metadata.page_table, metadata.compressed_seq_lens
-                )
+        if (
+            mode.is_decode()
+            and pool.offload_c4_indexer
+            and pool.c4_indexer_kv_pool is not None
+        ):
+            return pool.c4_indexer_kv_pool.decode_index
+        return None
 
     def _prepare_prefill_index_cache(
         self,

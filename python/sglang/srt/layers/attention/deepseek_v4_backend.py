@@ -162,6 +162,7 @@ from sglang.srt.utils.device import async_h2d
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
+    from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -2508,6 +2509,8 @@ class DeepseekV4AttnBackend(
     def make_forward_metadata_from_raw_decode(
         self,
         raw_metadata: DSV4RawDecodeMetadata,
+        *,
+        decode_index: Optional[DecodeIndexCache] = None,
     ) -> DSV4Metadata:
         req_pool_indices = raw_metadata.req_pool_indices
         seq_lens = raw_metadata.seq_lens
@@ -2520,12 +2523,12 @@ class DeepseekV4AttnBackend(
             max_seq_len=self.max_kv_len,
             out_loc=out_cache_loc,
             need_compress=True,
+            decode_index=decode_index if self.has_c4 else None,
         )
-        indexer_metadata = (
-            self.init_forward_metadata_indexer(core_attn_metadata)
-            if self.has_c4
-            else None
-        )
+        indexer_metadata = None
+        if self.has_c4:
+            indexer_metadata = self.init_forward_metadata_indexer(core_attn_metadata)
+            indexer_metadata.decode_index = decode_index
 
         low = core_attn_metadata.low_ratios
         c1_indexer_metadata = (
@@ -2658,9 +2661,8 @@ class DeepseekV4AttnBackend(
         elif isinstance(self.forward_metadata, DSV4RawDecodeMetadata):
             self.forward_metadata = self.make_forward_metadata_from_raw_decode(
                 raw_metadata=self.forward_metadata,
+                decode_index=self._get_decode_index_cache(forward_batch.forward_mode),
             )
-            if forward_batch.forward_mode.is_decode():
-                self._prepare_decode_index_cache(self.forward_metadata.indexer_metadata)
             self.tail_forward_metadata = None
 
         metadata = self.forward_metadata
@@ -5067,6 +5069,7 @@ class DeepseekV4AttnBackend(
         num_groups: Optional[int] = None,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
+        decode_index: Optional[DecodeIndexCache] = None,
     ) -> DSV4AttnMetadata:
         small_metadata = (
             not is_prefill
@@ -5097,6 +5100,13 @@ class DeepseekV4AttnBackend(
             swa_window=SWA_WINDOW,
         )
         seq_lens_casual = prep.seq_lens_casual
+        if decode_index is not None:
+            decode_index.start_step(
+                self.token_to_kv_pool,
+                prep.page_table,
+                seq_lens_casual,
+                lengths_in_full_tokens=True,
+            )
 
         raw_positions = prep.positions_casual
         request_layout = None
