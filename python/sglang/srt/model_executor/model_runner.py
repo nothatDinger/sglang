@@ -1168,6 +1168,16 @@ class ModelRunner:
         hisparse_top_k = getattr(
             self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
         )
+        kpool = getattr(self.model_config.hf_text_config, "index_kpool", 1) or 1
+        if kpool > 1:
+            # The indexer selects index_topk tokens from complete groups and
+            # appends the visible tail before the attention KV swap.
+            hisparse_top_k += kpool - 1
+            if hisparse_cfg.device_buffer_size < hisparse_top_k:
+                raise ValueError(
+                    f"HiSparse device_buffer_size must cover the pooled indexer "
+                    f"selection including its tail ({hisparse_top_k} tokens)."
+                )
         self.hisparse_coordinator = HiSparseCoordinator(
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,

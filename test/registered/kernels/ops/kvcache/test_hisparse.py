@@ -357,6 +357,17 @@ def test_load_cache_to_device_buffer_fast_path_overwrites_stale_output() -> None
     assert torch.equal(out.cpu(), torch.tensor([[7, -1, -1, -1]], dtype=torch.int32))
 
 
+def test_long_sequence_ignores_padded_kpool_tail() -> None:
+    state = _long_case()
+    out = _run_kernel(
+        top_k_tokens=torch.tensor([[4, 7, -1]], dtype=torch.int32, device=DEVICE),
+        seq_len=8,
+        output_fill_value=123456,
+        **state,
+    )
+    assert out.cpu().tolist() == [[7, 11, -1]]
+
+
 def test_load_cache_to_device_buffer_hits_newest_and_updates_lru() -> None:
     state = _long_case()
 

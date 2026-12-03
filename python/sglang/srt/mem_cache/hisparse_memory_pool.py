@@ -52,7 +52,10 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         kv_scale_ue8m0: bool = False,
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
+        offload_index_k: bool = False,
     ):
+        self.offload_index_k = offload_index_k
+        self.glm_index_cache = None
         super().__init__(
             size=size,
             page_size=page_size,
@@ -78,6 +81,16 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         )
         self.bytes_per_token = self.kv_cache_dim * self.dtype.itemsize
         self.data_strides = torch.full_like(self.data_ptrs, self.bytes_per_token)
+
+    def _create_index_key_cache(self):
+        if self.offload_index_k:
+            from sglang.srt.layers.attention.dsa.glm_index_offload import (
+                GLMIndexKeyCache,
+            )
+
+            self.glm_index_cache = GLMIndexKeyCache(self, self.index_buf_size)
+            return self.glm_index_cache
+        return super()._create_index_key_cache()
 
     def translate_loc_to_hisparse_device(
         self, compressed_indices: torch.Tensor

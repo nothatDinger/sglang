@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
@@ -68,6 +69,13 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+
+def _prefill_index_pages(pool, pages):
+    cache = getattr(pool, "glm_index_cache", None)
+    if cache is not None and cache.active_batch is not None:
+        return cache.active_batch.compact_pages(pages)
+    return pages
 
 
 def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
@@ -318,6 +326,9 @@ class IndexerKPool(MultiPlatformOp):
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)
 
+        cache = getattr(pool, "glm_index_cache", None)
+        if cache is not None and cache.active_batch is not None:
+            write_locs = cache.active_batch.compact_slots(write_locs)
         buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
         return kpool_softmax_rotate_write_cache(
             pool=pool,
@@ -405,6 +416,10 @@ class IndexerKPool(MultiPlatformOp):
                 pool.invalidate_index_buffer_for_layer(layer_id)
 
             writes, tails = plan.writes, plan.tails
+            write_loc = writes.write_loc
+            cache = getattr(pool, "glm_index_cache", None)
+            if cache is not None and cache.active_batch is not None:
+                write_loc = cache.active_batch.compact_slots(write_loc)
             if writes.is_empty and tails.is_empty:
                 return None
 
@@ -414,7 +429,7 @@ class IndexerKPool(MultiPlatformOp):
                     active = torch.ones_like(writes.req, dtype=torch.bool)
                     if bool(active.any().item()):
                         active_req = writes.req[active]
-                        active_write_loc = writes.write_loc[active]
+                        active_write_loc = write_loc[active]
                         active_chunk_max = writes.chunk_src[active].to(
                             torch.long
                         ) + torch.clamp(
@@ -483,7 +498,7 @@ class IndexerKPool(MultiPlatformOp):
                     chunk_src_start=writes.chunk_src,
                     tail_logical_base=writes.tail_logical_base,
                     ape=self.index_kpool_compress_ape,
-                    loc=writes.write_loc,
+                    loc=write_loc,
                     round_scale=self.scale_fmt is not None,
                 )
 
@@ -1198,7 +1213,7 @@ class IndexerKPool(MultiPlatformOp):
             gather_index_k_scale_prefix_into(
                 pool=pool,
                 buf=self._get_index_k_read_buffer(pool, layer_id),
-                page_indices=plan.ragged_concat_page_table,
+                page_indices=_prefill_index_pages(pool, plan.ragged_concat_page_table),
                 seq_len=total_k_rows,
                 k_out=k_u8,
                 scale_out=k_scale,
@@ -1376,7 +1391,7 @@ class IndexerKPool(MultiPlatformOp):
                         gather_index_k_scale_prefix_into(
                             pool=pool,
                             buf=self._get_index_k_read_buffer(pool, layer_id),
-                            page_indices=pooled_page_table,
+                            page_indices=_prefill_index_pages(pool, pooled_page_table),
                             seq_len=curr_pool_start,
                             k_out=k_u8,
                             scale_out=k_scale,
@@ -1538,14 +1553,21 @@ class IndexerKPool(MultiPlatformOp):
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         if metadata is None:
             return
-        self._forward_cuda_skip_logits(
-            x,
-            positions,
-            forward_batch,
-            layer_id,
-            metadata=metadata,
-            return_indices=False,
-        )
+        pool = get_token_to_kv_pool()
+        cache = getattr(pool, "glm_index_cache", None)
+        with (
+            cache.prefill_layer(pool, layer_id, forward_batch)
+            if cache is not None
+            else nullcontext()
+        ):
+            self._forward_cuda_skip_logits(
+                x,
+                positions,
+                forward_batch,
+                layer_id,
+                metadata=metadata,
+                return_indices=False,
+            )
 
     def _forward_cuda_target_verify(
         self,
@@ -1641,6 +1663,22 @@ class IndexerKPool(MultiPlatformOp):
         return_indices: bool = True,
         use_cuda_graph: bool = True,
     ) -> Optional[torch.Tensor]:
+        pool = get_token_to_kv_pool()
+        cache = getattr(pool, "glm_index_cache", None)
+        if (
+            cache is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            with cache.prefill_layer(pool, layer_id, forward_batch):
+                return self._forward_cuda_impl(
+                    x,
+                    q_lora,
+                    positions,
+                    forward_batch,
+                    layer_id,
+                    return_indices,
+                    cache=cache,
+                )
         if (
             use_cuda_graph
             and is_in_breakable_cuda_graph()
@@ -1666,12 +1704,7 @@ class IndexerKPool(MultiPlatformOp):
             )
             return output if return_indices else None
         return self._forward_cuda_impl(
-            x,
-            q_lora,
-            positions,
-            forward_batch,
-            layer_id,
-            return_indices,
+            x, q_lora, positions, forward_batch, layer_id, return_indices, cache=cache
         )
 
     @property
@@ -1686,6 +1719,7 @@ class IndexerKPool(MultiPlatformOp):
         forward_batch: ForwardBatch,
         layer_id: int,
         return_indices: bool = True,
+        cache=None,
     ) -> Optional[torch.Tensor]:
         if is_hip() and not is_gfx1250_supported():
             from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
@@ -1756,6 +1790,41 @@ class IndexerKPool(MultiPlatformOp):
                 metadata,
                 return_indices,
             )
+
+        if cache is not None and mode.is_decode():
+            # Submit Q to the CPU before enqueueing the update of this step's
+            # group and tail. The CPU reads stable pages while the writer runs.
+            query, key, _, _ = self._get_q_k_bf16(
+                q_lora, x, positions, False, forward_batch
+            )
+            if return_indices:
+                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                weights = self._resolve_head_gate_weights(x, q_scale, None)
+                out, lengths = cache.stage_decode(
+                    get_token_to_kv_pool(),
+                    self,
+                    forward_batch,
+                    metadata,
+                    q_fp8,
+                    weights,
+                )
+            # M-RoPE coordinates can have three axes. Group boundaries use
+            # the request's logical token position, including graph padding.
+            rows = min(
+                key.size(0),
+                forward_batch.out_cache_loc.numel(),
+                forward_batch.seq_lens.numel(),
+                forward_batch.req_pool_indices.numel(),
+            )
+            self._compress_write(
+                x[:rows],
+                key[:rows],
+                forward_batch.seq_lens[:rows] - 1,
+                forward_batch,
+                layer_id,
+                metadata,
+            )
+            return cache.finish_decode(out, lengths) if return_indices else None
 
         precompute_compress_gate = (
             self.index_kpool > 1
@@ -1828,6 +1897,8 @@ class IndexerKPool(MultiPlatformOp):
                 )
             else:
                 if has_kpool_extend_plan:
+                    if cache is not None:
+                        cache.publish()
                     topk_result = self._get_topk_ragged_kpool_plan(
                         forward_batch,
                         layer_id,

@@ -265,10 +265,40 @@ def _make_eager_idle_topk_result(
     )
 
 
+def _head_gate_input(x):
+    if not isinstance(x, tuple):
+        return x
+    # AITER projects the BF16 member of (FP8, scale, BF16) directly.
+    if _use_aiter and _is_gfx95_supported and len(x) == 3:
+        return x
+    assert len(x) in (2, 3), "Expected (x, scale) or (x, scale, bf16)"
+    quantized, scale = x[:2]
+    if (
+        scale is not None
+        and quantized.dim() == scale.dim() == 2
+        and quantized.size(0) == scale.size(0)
+        and scale.size(1) > 0
+        and quantized.size(1) % scale.size(1) == 0
+    ):
+        return (
+            quantized.float()
+            .reshape(
+                quantized.size(0), scale.size(1), quantized.size(1) // scale.size(1)
+            )
+            .mul_(scale.float().unsqueeze(-1))
+            .reshape_as(quantized)
+            .to(torch.bfloat16)
+        )
+    return quantized.to(torch.bfloat16)
+
+
 def _index_k_write_targets(pool, layer_id: int, loc: torch.Tensor):
     """(index-K buffer, token slots, selected token rows or None) to write."""
     shard_pool = get_kv_shard_pool(pool)
     if shard_pool is None:
+        cache = getattr(pool, "glm_index_cache", None)
+        if cache is not None and cache.active_batch is not None:
+            loc = cache.active_batch.compact_slots(loc)
         return ((pool.get_index_k_with_scale_buffer(layer_id=layer_id), loc, None),)
     return shard_pool.index_key_cache.write_targets(layer_id, loc)
 
@@ -2443,15 +2473,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         if metadata is None:
             return
-        self._forward_cuda_k_only(
-            x,
-            positions,
-            forward_batch,
-            layer_id,
-            act_quant,
-            metadata,
-            return_indices=False,
-        )
+        pool = get_token_to_kv_pool()
+        cache = getattr(pool, "glm_index_cache", None)
+        with (
+            cache.prefill_layer(pool, layer_id, forward_batch)
+            if cache is not None
+            else contextlib.nullcontext()
+        ):
+            self._forward_cuda_k_only(
+                x,
+                positions,
+                forward_batch,
+                layer_id,
+                act_quant,
+                metadata,
+                return_indices=False,
+            )
 
     def forward_native(self, *args, **kwargs):
         # The indexer has no pure-torch reference path; it only runs on
@@ -2500,6 +2537,97 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
             return maybe_capture_indexer_topk(layer_id, topk_result)
 
+        pool = get_token_to_kv_pool()
+        cache = getattr(pool, "glm_index_cache", None)
+        if cache is not None:
+            if forward_batch.forward_mode.is_decode():
+                return self._decode_host_index(
+                    cache,
+                    pool,
+                    x,
+                    q_lora,
+                    positions,
+                    forward_batch,
+                    layer_id,
+                    return_indices,
+                )
+            if forward_batch.forward_mode.is_extend_without_speculative():
+                with cache.prefill_layer(pool, layer_id, forward_batch):
+                    return self._forward_cuda_impl(
+                        x,
+                        q_lora,
+                        positions,
+                        forward_batch,
+                        layer_id,
+                        return_indices,
+                        False,
+                    )
+        return self._forward_cuda_impl(
+            x,
+            q_lora,
+            positions,
+            forward_batch,
+            layer_id,
+            return_indices,
+            use_cuda_graph,
+        )
+
+    def _decode_host_index(
+        self, cache, pool, x, q_lora, positions, fb, layer_id, return_indices
+    ):
+        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+
+        metadata = get_attn_backend().get_indexer_metadata(layer_id, fb)
+        if metadata is None:
+            return None
+        if self.use_dsa_indexer_fusion:
+            key, gates = self._fused_k_weights(x)
+            if return_indices:
+                q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
+                q, weights = self._fused_q_quant(q, gates, positions)
+                out, lengths = cache.stage_decode(pool, self, fb, metadata, q, weights)
+            loc = fb.out_cache_loc[: key.size(0)]
+            self._fused_k_prepare_and_store(
+                key[: loc.numel()],
+                positions[..., : loc.numel()],
+                fb,
+                layer_id,
+                act_quant,
+                out_cache_loc=loc,
+            )
+        else:
+            q, key, _ = self._get_q_k_bf16(q_lora, x, positions, False, fb)
+            if return_indices:
+                q, scale = self._quantize_query(q, act_quant)
+                gate_x = _head_gate_input(x)
+                if getattr(self.weights_proj, "set_lora", False):
+                    gates = self.weights_proj(gate_x)[0].float() * self.n_heads**-0.5
+                    weights = self._apply_q_scale_and_softmax_scale(gates, scale)
+                else:
+                    weights = self._get_logits_head_gate(gate_x, scale)
+                out, lengths = cache.stage_decode(pool, self, fb, metadata, q, weights)
+            loc = fb.out_cache_loc[: key.size(0)]
+            self._store_index_k_cache(
+                fb, layer_id, key[: loc.numel()], act_quant=act_quant, out_cache_loc=loc
+            )
+        if not return_indices:
+            return None
+        result = cache.finish_decode(out, lengths)
+        return maybe_capture_indexer_topk(
+            layer_id, _broadcast_indexer_topk_from_rank0(result)
+        )
+
+    def _forward_cuda_impl(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        return_indices: bool = True,
+        use_cuda_graph: bool = True,
+    ) -> Optional[torch.Tensor]:
+        x_meta = x[0] if isinstance(x, tuple) else x
         if _is_hip and not _is_gfx1250_supported:
             from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
         elif not _is_npu:
@@ -2723,46 +2851,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 # full graph split path when prefill requires it.
                 q_fp8, q_scale = self._quantize_query(query, act_quant)
 
-            # aiter (ROCm gfx95): the 3-tuple (fp8, scale, bf16) from
-            # fused_rms_fp8_group_quant is passed directly to _get_logits_head_gate,
-            # which extracts the bf16 tensor via _project_head_gates,
-            # completely skipping the FP8 dequantization path below.
-            if (
-                _use_aiter
-                and _is_gfx95_supported
-                and isinstance(x, tuple)
-                and len(x) == 3
-            ):
-                x_for_gate = x
-            elif isinstance(x, tuple):
-                assert len(x) in (
-                    2,
-                    3,
-                ), "For tuple input, only (x, x_s) or (x, x_s, y) formats are accepted"
-                x_q, x_s = x[0], x[1]
-                if (
-                    x_s is not None
-                    and x_q.dim() == 2
-                    and x_s.dim() == 2
-                    and x_q.shape[0] == x_s.shape[0]
-                ):
-                    m, n = x_q.shape
-                    ng = x_s.shape[1]
-                    if ng > 0 and n % ng == 0:
-                        group = n // ng
-                        x_for_gate = (
-                            x_q.to(torch.float32)
-                            .view(m, ng, group)
-                            .mul_(x_s.to(torch.float32).unsqueeze(-1))
-                            .view(m, n)
-                            .to(torch.bfloat16)
-                        )
-                    else:
-                        x_for_gate = x_q.to(torch.bfloat16)
-                else:
-                    x_for_gate = x_q.to(torch.bfloat16)
-            else:
-                x_for_gate = x
+            x_for_gate = _head_gate_input(x)
 
             if in_piecewise_or_breakable_cuda_graph:
                 if self.use_dsa_indexer_fusion:
@@ -2826,6 +2915,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     "Internal error: in-graph DSA prefill must go through the "
                     "graph DSA split-op dispatch"
                 )
+                cache = getattr(get_token_to_kv_pool(), "glm_index_cache", None)
+                if cache is not None:
+                    cache.publish()
                 topk_result = self._get_topk_ragged(
                     forward_batch,
                     layer_id,

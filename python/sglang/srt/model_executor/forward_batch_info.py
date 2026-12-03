@@ -1032,16 +1032,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if id(req) not in decoding_req_ids
             )
 
+        pool = getattr(model_runner, "token_to_kv_pool", None)
         hisparse_prefill_caches = None
         if (
             extend_is_final_cpu is not None
             and batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
-            and getattr(
-                getattr(model_runner, "token_to_kv_pool", None),
-                "offload_c4_indexer",
-                False,
+            and (
+                getattr(pool, "offload_c4_indexer", False) is True
+                or getattr(pool, "offload_index_k", False) is True
             )
-            is True
         ):
             from sglang.srt.layers.attention.dsv4.prefill_index_cache import (
                 request_index_caches,

@@ -93,17 +93,19 @@ class PrefillIndexBatch:
         query_index: torch.Tensor | slice | None,
         caches: list[PrefillIndexCache],
         finals: list[bool],
+        compress_ratio: int = 4,
+        per_request_table: bool = False,
     ):
         self.page_size = page_size
         self.caches = caches
         self.finals = finals
         self.active_layers: dict[Layer, Buffers] = {}
         self.backups = {}
-        self.ends = [length // 4 for length in seq_lens]
+        self.ends = [length // compress_ratio for length in seq_lens]
         prefixes = [
             end - extend for end, extend in zip(seq_lens, extend_lens, strict=True)
         ]
-        self.prefixes = [prefix // 4 for prefix in prefixes]
+        self.prefixes = [prefix // compress_ratio for prefix in prefixes]
         self.has_new_keys = any(
             end > prefix for end, prefix in zip(self.ends, self.prefixes)
         )
@@ -111,7 +113,7 @@ class PrefillIndexBatch:
         self.starts = list(accumulate(self.pages, initial=1))
         self.num_pages = self.starts[-1]
         self.host_out_loc = physical_out_loc.contiguous()
-        full_page = page_size * 4
+        full_page = page_size * compress_ratio
         self.host_pages = (
             req_to_token[
                 req_pool_indices[: len(caches)].long(),
@@ -142,14 +144,18 @@ class PrefillIndexBatch:
         tables = torch.where(
             columns < counts[:, None], starts[:, None] + columns, 0
         ).int()
-        self.page_table = tables[owner if query_index is None else owner[query_index]]
+        self.page_table = (
+            tables[:-1]
+            if per_request_table
+            else tables[owner if query_index is None else owner[query_index]]
+        )
 
         write_rows = physical_out_loc.numel()
         write_owner = owner[:write_rows]
         position = causal_seq_lens[:write_rows] - 1
         self.out_loc = torch.where(
             (physical_out_loc > 0) & (write_owner < len(caches)),
-            starts[write_owner] * page_size + position // 4,
+            starts[write_owner] * page_size + position // compress_ratio,
             0,
         )
 

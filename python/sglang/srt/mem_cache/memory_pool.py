@@ -4314,6 +4314,7 @@ class HybridLinearKVPool(KVCache):
         host_to_device_ratio: Optional[int] = None,
         use_fp4_indexer: bool = False,
         use_combined_kv_buffer: bool = False,
+        offload_index_k: bool = False,
     ):
         self.size = size
         self.dtype = dtype
@@ -4372,7 +4373,10 @@ class HybridLinearKVPool(KVCache):
             hisparse_kwargs = (
                 {}
                 if host_to_device_ratio is None
-                else {"host_to_device_ratio": host_to_device_ratio}
+                else {
+                    "host_to_device_ratio": host_to_device_ratio,
+                    "offload_index_k": offload_index_k,
+                }
             )
             self.full_kv_pool = DSAPoolClass(
                 size=size,
@@ -4415,6 +4419,8 @@ class HybridLinearKVPool(KVCache):
         if isinstance(self.full_kv_pool, MHATokenToKVPool):
             # Only the hybrid root knows the model IDs of its compact child.
             self.full_kv_pool.model_layer_ids = tuple(full_attention_layer_ids)
+        self.glm_index_cache = getattr(self.full_kv_pool, "glm_index_cache", None)
+        self.offload_index_k = self.glm_index_cache is not None
         self.full_attention_layer_id_mapping = {
             id: i for i, id in enumerate(full_attention_layer_ids)
         }
@@ -5659,6 +5665,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
             )
 
         kv_infos = super().get_device_pool_infos()
+        if getattr(self, "offload_index_k", False):
+            return kv_infos
         # Local buffer positions, translated to model layer IDs below.
         index_buffer_layer_ids = tuple(
             layer
@@ -5969,6 +5977,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     def get_kv_size_bytes(self):
         kv_size_bytes = super().get_kv_size_bytes()
+        if getattr(self, "offload_index_k", False):
+            return kv_size_bytes
         for index_k_cache in self.index_k_with_scale_buffer:
             kv_size_bytes += get_tensor_size_bytes(index_k_cache)
         if self.index_k_fp4:  # the FP4 keys' exponents

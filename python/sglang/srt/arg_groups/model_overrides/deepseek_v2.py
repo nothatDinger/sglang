@@ -86,6 +86,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
         is_deepseek_dsa,
         is_kimi_k31,
         unwrap_modelopt_quantization_config,
+        use_glm_index_offload,
     )
 
     model_arch = (getattr(hf_config, "architectures", None) or [None])[0]
@@ -113,6 +114,20 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
             _reject_unsupported_hyv4_flash(cfg)
 
     overrides: Dict[str, Any] = {}
+    if use_glm_index_offload(hf_config, cfg):
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            with_phase,
+        )
+
+        graph = with_phase(
+            cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+        )
+        if graph.decode.backend != Backend.DISABLED:
+            graph = with_phase(graph, Phase.DECODE, backend=Backend.BREAKABLE)
+        overrides["cuda_graph_config"] = graph
+        logger.info("GLM HiSparse index K on host, GPU prefill and CPU decode TopK.")
 
     if model_arch in ("HYV4ForCausalLM", "HYV4ForCausalLMNextN"):
         quant_cfg = getattr(hf_config, "quantization_config", None) or {}

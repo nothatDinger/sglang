@@ -31,8 +31,31 @@ class _KPoolForwardInputs:
     full_seqlens_expanded: Optional[torch.Tensor] = None
 
 
+# FlashMLA's 64- and 128-head kernels both accept 128-column tiles.
+FLASHMLA_KPOOL_ALIGNMENT = 128
+
+
+def hisparse_kpool_attention_table(table, kpool, impl):
+    if kpool > 1 and impl in (
+        "flashmla_kv",
+        "flashmla_sparse",
+        "flashinfer_sparse_mla",
+    ):
+        pad = -table.shape[1] % FLASHMLA_KPOOL_ALIGNMENT
+        if pad:
+            return torch.nn.functional.pad(table, (0, pad), value=-1)
+    return table
+
+
 class DeepseekSparseAttnBackendKPoolMixin:
     """KPool-specific metadata and tail handling for the DSA backend."""
+
+    @property
+    def flashmla_topk(self) -> int:
+        if self.hisparse_coordinator is not None and self.dsa_index_kpool > 1:
+            width = self.dsa_index_topk + self.dsa_index_kpool - 1
+            return width + (-width % FLASHMLA_KPOOL_ALIGNMENT)
+        return self.dsa_index_topk
 
     def _check_kpool_tail_backend(
         self,
@@ -44,6 +67,12 @@ class DeepseekSparseAttnBackendKPoolMixin:
         # picks. Only over a bf16 or raw NoPE fp8 pool: gathering packed fp8
         # rows through KPool tail columns is untested, so that combination keeps
         # the guard.
+        if getattr(self, "hisparse_coordinator", None) is not None and dsa_impl in (
+            "flashmla_sparse",
+            "flashmla_kv",
+            "flashinfer_sparse_mla",
+        ):
+            return
         if (
             dsa_impl == "flashmla_sparse_q8"
             and phase == "prefill"
@@ -74,7 +103,13 @@ class DeepseekSparseAttnBackendKPoolMixin:
         ):
             return dsa_impl
         if self.device_sm_major >= 10:
-            return "trtllm"
+            # TRTLLM uses its own slot-table path; the HiSparse path has already
+            # translated prefill locations or swapped the decode selection.
+            return (
+                "flashmla_sparse"
+                if getattr(self, "hisparse_coordinator", None) is not None
+                else "trtllm"
+            )
         if self.device_sm_major == 9:
             return "fa3"
         return dsa_impl

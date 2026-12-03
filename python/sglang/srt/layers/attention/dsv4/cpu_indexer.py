@@ -25,6 +25,7 @@ from sglang.srt.utils.nvtx_utils import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsa.glm_index_offload import GLMIndexKeyCache
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
 logger = logging.getLogger(__name__)
@@ -77,9 +78,13 @@ def _scoring_threads(
 
 
 class CPUDecodeIndexer:
-    """Stage each CSA query against the decode step's shared host page metadata."""
+    """Stage a replicated index query against the decode step's host page table."""
 
-    def __init__(self, page_size: int):
+    def __init__(
+        self, page_size: int, *, num_init_tokens: int = 0, num_local_tokens: int = 0
+    ):
+        self.num_init_tokens = num_init_tokens
+        self.num_local_tokens = num_local_tokens
         self.page_size = page_size
         self.row_shard = None
         local_ranks = 1
@@ -137,7 +142,7 @@ class CPUDecodeIndexer:
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         weights: torch.Tensor,
-        pool: DeepSeekV4TokenToKVPool,
+        pool: DeepSeekV4TokenToKVPool | GLMIndexKeyCache,
         layer_id: int,
         num_reqs: int,
         out_shape: tuple[int, int],
@@ -213,6 +218,8 @@ class CPUDecodeIndexer:
             stable_lengths=self.stable_lengths[self.row_slice],
             writes_done=writes_done,
             num_threads=self.num_threads,
+            num_init_tokens=self.num_init_tokens,
+            num_local_tokens=self.num_local_tokens,
         )
         # The next GPU segment consumes this buffer at its captured address.
         with forward_nvtx_range("c4_index.submit_indices"):
@@ -327,6 +334,8 @@ class _CPUIndexQuery:
         stable_lengths: list[int],
         writes_done: torch.Event | None = None,
         num_threads: int = 1,
+        num_init_tokens: int = 0,
+        num_local_tokens: int = 0,
     ) -> torch.Tensor:
         result = torch.full(
             self.out_shape,
@@ -372,6 +381,10 @@ class _CPUIndexQuery:
                 )
 
         def select(row, logits):
+            if num_init_tokens:
+                logits[:num_init_tokens] = float("inf")
+            if num_local_tokens:
+                logits[-num_local_tokens:] = float("inf")
             with forward_nvtx_range("c4_index.select"):
                 result[row].copy_(logits.topk(topk, sorted=False).indices)
 

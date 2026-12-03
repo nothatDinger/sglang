@@ -34,6 +34,7 @@ from sglang.srt.configs.model_config import (
     is_minimax_sparse,
     is_unlimited_ocr_v2,
     supports_dsv4_indexer_offload,
+    use_glm_index_offload,
     uses_compressed_kv_attention,
     uses_minimax_m3_packed_nvfp4_kv,
 )
@@ -740,6 +741,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     ) -> int:
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
+        if not kvc.is_draft_worker and use_glm_index_offload(
+            kvc.model_config.hf_config, kvc.server_args
+        ):
+            return 0
         index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
         indexer_size_per_token = ceil_div(
             DSATokenToKVPool.index_bytes_per_token_for(

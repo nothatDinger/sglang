@@ -39,6 +39,7 @@ from sglang.srt.configs.model_config import (
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
     supports_dsv4_indexer_offload,
+    use_glm_index_offload,
     uses_compressed_kv_attention,
 )
 from sglang.srt.distributed.utils import get_pp_indices
@@ -2583,6 +2584,9 @@ class KVCacheConfigurator:
             PoolCls = HiSparseDSATokenToKVPool
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
+            pool_kwargs["offload_index_k"] = use_glm_index_offload(
+                self.model_config.hf_config, self.server_args
+            )
             pool_kwargs["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
@@ -2602,7 +2606,9 @@ class KVCacheConfigurator:
             PoolCls = dsa_pool_class
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
-        if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
+        if pool_kwargs.get("offload_index_k") or _should_elide_dsa_index_k(
+            is_draft_worker=self.is_draft_worker
+        ):
             pool_kwargs["skip_topk_layers"] = [
                 dsa_layer_skips_topk(self.model_config.hf_config, layer_id)
                 for layer_id in range(
@@ -2946,6 +2952,9 @@ class KVCacheConfigurator:
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
             full_pool_class = HiSparseDSATokenToKVPool
+            extra_args["offload_index_k"] = use_glm_index_offload(
+                self.model_config.hf_config, self.server_args
+            )
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )

@@ -6,7 +6,7 @@ metatags:
 
 HiSparse reduces per-request GPU memory consumption during the decode phase by maintaining only a small "hot" KV buffer on GPU while keeping complete KV data in CPU pinned memory. Combined with PD disaggregation, it enables significantly higher decode concurrency.
 
-> **Prerequisites**: HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1, and the DSA layers of Kimi-K3.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. Additionally, HiSparse currently requires **PD disaggregation mode** and is enabled on the **decode instance** only.
+> **Prerequisites**: HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1, and the DSA layers of Kimi-K3.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. The PD workflow below enables HiSparse on the decode instance. DeepSeek-V4-Flash and the GLM-5.3 models also support standalone index offload.
 
 ## Why HiSparse?
 
@@ -69,6 +69,14 @@ During eager FP8 prefill on NVIDIA GPUs with attention TP and `attn_cp_size=1`, 
 The CPU extension builds on first use with a C++ compiler, OpenMP and Ninja. It uses AVX-512F when the host supports it. By default it divides the CPU budget from the process affinity and cgroup v2 quota among the local model workers. Set `SGLANG_DSV4_CPU_INDEXER_THREADS` to a positive integer to choose the maximum scoring threads per rank, for example when each rank already has a dedicated CPU set.
 
 To track progress, start the server with `SGLANG_LOG_FORWARD_ITERS=1`. The periodic decode log includes the forward iteration and generation throughput. The `#full token` and `#gpu token` fields report cache pool occupancy.
+
+### GLM-5.3 and GLM-5.3-Flash index key cache
+
+On a standalone NVIDIA CUDA server, use `--enable-hisparse --disable-radix-cache` with either model. Index offload supports FP8 index keys and non-speculative decode with attention TP. The CPU extension uses AVX-512F when available. Prefill runs the model's GPU indexer on request-owned device pages across chunks and backs up new keys and scales to pinned host memory. The final prefill forward releases the request's device copy. Persistent index history occupies host memory, and automatic GPU KV sizing excludes it.
+
+During decode, the CPU computes the weighted ReLU dot products and selects logical positions. Layers sharing a selection reuse their producer's indices. For GLM-5.3-Flash, the native compressor keeps the unfinished four-token group's keys and gate scores on the GPU. The CPU selects up to 512 completed groups. The GPU expands those IDs and appends up to three visible tail tokens before the attention KV swap. Set `device_buffer_size` to at least 2051 for this model (the HiSparse default is 4096). Decode uses breakable CUDA Graphs when graphs are enabled.
+
+Set `SGLANG_GLM_INDEX_OFFLOAD=0` before startup for a GPU-resident baseline. The baseline includes the full index in the GPU memory budget. Set it to `1` for a renamed local GLM-5.3 checkpoint. Speculative decoding, context parallelism, PD disaggregation and FP4 index configurations use their existing index paths.
 
 ## Server Arguments
 

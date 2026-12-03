@@ -493,6 +493,41 @@ def supports_dsv4_indexer_offload(config, device: str) -> bool:
     )
 
 
+def use_glm_index_offload(config, args) -> bool:
+    """One decision for GPU budgeting, host allocation, and graph resolution."""
+    arch = _hf_arch(config)
+    if arch not in ("GlmMoeDsaForCausalLM", "Glm5NextForConditionalGeneration"):
+        return False
+    if not getattr(args, "enable_hisparse", False):
+        return False
+    text = _hf_attr(config, "text_config") or config
+    ratio = _hf_attr(text, "index_kpool") or 1
+    requested = envs.SGLANG_GLM_INDEX_OFFLOAD.get()
+    if requested is None:
+        checkpoint = str(getattr(args, "model_path", "")).lower().replace("_", "-")
+        requested = (
+            arch == "Glm5NextForConditionalGeneration"
+            or "glm-5.3" in checkpoint
+            or "glm5.3" in checkpoint
+        )
+    return (
+        requested
+        and str(getattr(args, "device", "")).partition(":")[0] == "cuda"
+        and not is_hip()
+        and _hf_attr(text, "index_head_dim") == 128
+        and ratio in (1, 4)
+        and not getattr(args, "enable_fp4_indexer", False)
+        and not getattr(args, "enable_dsa_fp4_indexer", False)
+        and str(getattr(args, "speculative_algorithm", None) or "NONE").upper()
+        == "NONE"
+        and getattr(args, "disaggregation_mode", "null") in (None, "null")
+        and not getattr(args, "enable_prefill_cp", False)
+        and getattr(args, "attn_cp_size", 1) == 1
+        and getattr(args, "dcp_size", 1) == 1
+        and not getattr(args, "enable_hierarchical_cache", False)
+    )
+
+
 def is_ernie5_5(config) -> bool:
     return _hf_arch(config) in ERNIE5_5_ARCHS
 

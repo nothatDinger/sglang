@@ -67,6 +67,7 @@ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
     _KPoolForwardInputs,
+    hisparse_kpool_attention_table,
 )
 from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
     DeepseekSparseAttnBackendMTPPrecomputeMixin,
@@ -2921,6 +2922,9 @@ class DeepseekSparseAttnBackend(
                 page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
                     page_table_1
                 ).to(torch.int32)
+            page_table_1 = hisparse_kpool_attention_table(
+                page_table_1, self.dsa_index_kpool, dsa_impl
+            )
 
         if dsa_impl == "tilelang":
             if q_rope is not None:
@@ -3255,6 +3259,9 @@ class DeepseekSparseAttnBackend(
                 forward_batch.seq_lens,
                 topk_indices,
                 layer.layer_id,
+            )
+            page_table_1 = hisparse_kpool_attention_table(
+                page_table_1, self.dsa_index_kpool, dsa_impl
             )
         elif self.use_fused_topk:
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
@@ -4088,7 +4095,7 @@ class DeepseekSparseAttnBackend(
             num_splits = None
         indices = page_table_1.unsqueeze(1)
         assert (
-            indices.shape[-1] == self.dsa_index_topk
+            indices.shape[-1] == self.flashmla_topk
         )  # requirement of FlashMLA decode kernel
         if dcp_partial:
             tile_scheduler_metadata = self._dcp_flashmla_sched_meta(
@@ -5230,7 +5237,7 @@ class DeepseekSparseAttnBackend(
             num_heads_k=1,
             num_heads_q=num_heads_q,
             is_fp8_kvcache=True,
-            topk=self.dsa_index_topk,
+            topk=self.flashmla_topk,
         )
 
         return DSAFlashMLAMetadata(
