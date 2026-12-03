@@ -37,12 +37,16 @@ logger = logging.getLogger(__name__)
 
 
 def link_index_prediction_layers(layers, *, subbatch_start=None):
-    """Link local index producers in execution order without registering child modules."""
+    """Link consecutive local layers that compute a fresh decode TopK."""
     previous = None
     for layer in layers:
         attn = layer.self_attn
         indexer = getattr(attn, "indexer", None)
-        if indexer is None or getattr(attn, "compress_ratio", 4) != 4:
+        if (
+            indexer is None
+            or getattr(attn, "skip_topk", False)  # GLM IndexShare
+            or getattr(attn, "compress_ratio", 4) != 4  # DeepSeek V4 CSA
+        ):
             continue
         if previous is not None:
             previous.next_index_attention = weakref.ref(attn)

@@ -82,6 +82,8 @@ Set `SGLANG_GLM_INDEX_OFFLOAD=0` before startup for a GPU-resident baseline. The
 
 With index offload on DeepSeek-V4-Flash or GLM-5.3, set `SGLANG_INDEX_LAYER_AHEAD=1` to enable approximate decode indexing. Each indexed layer uses its normalized attention input and the next indexed layer's projection weights to start scoring that layer's host index on a CPU worker. On DeepSeek V4 the predictor advances from CSA to CSA, skipping intervening HCA layers. The first indexed layer of each pipeline stage uses its own query.
 
+On GLM, prediction follows the model's IndexShare schedule. For example, if layers 0, 3 and 5 compute fresh TopK indices, layer 3 projects layer 0's normalized attention input and layer 5 projects layer 3's. Shared layers 1 and 2 reuse layer 0's selected indices, and shared layer 4 reuses layer 3's.
+
 Each target layer writes its index keys from its actual input, scores any pages that may have changed and completes TopK before attention consumes the indices. Predictions can change the selected positions and generated output. The default is `0`.
 
 ## Server Arguments

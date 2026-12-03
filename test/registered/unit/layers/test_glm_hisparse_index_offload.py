@@ -1,8 +1,6 @@
 """Exercise the GLM HiSparse index pool with native stores, gathers and CPU TopK."""
 
 import copy
-import weakref
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,7 +11,7 @@ from triton.runtime.interpreter import InterpretedFunction
 
 from sglang.kernels.ops.kvcache import dsa_index_k_cache, dsv4_index_k_cache
 from sglang.srt.arg_groups.model_overrides.deepseek_v2 import _deepseek_family_overrides
-from sglang.srt.configs.model_config import use_glm_index_offload
+from sglang.srt.configs.model_config import dsa_layer_skips_topk, use_glm_index_offload
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import (
     dsa_indexer,
@@ -79,7 +77,7 @@ def device(request, monkeypatch):
     return device
 
 
-def make_pool(device, ratio, *, pages=7, offload=True, skip_last=True):
+def make_pool(device, ratio, *, pages=7, offload=True, skip_topk_layers=(False, True)):
     return HiSparseDSATokenToKVPool(
         size=pages * 64 * ratio,
         page_size=64 * ratio,
@@ -87,14 +85,14 @@ def make_pool(device, ratio, *, pages=7, offload=True, skip_last=True):
         qk_rope_head_dim=64,
         kv_cache_dim=576,
         dtype=torch.bfloat16,
-        layer_num=2,
+        layer_num=len(skip_topk_layers),
         index_head_dim=128,
         device=str(device),
         index_kpool=ratio,
         index_kpool_compress=ratio > 1,
         enable_memory_saver=False,
         max_running_requests=4,
-        skip_topk_layers=[False, skip_last],
+        skip_topk_layers=list(skip_topk_layers),
         host_to_device_ratio=2,
         offload_index_k=offload,
     )
@@ -230,7 +228,7 @@ def test_chunked_prefill_and_first_decode(device, ratio, monkeypatch):
 
 
 def test_subbatches_start_with_their_own_index_rows(device):
-    pool = make_pool(device, 1, skip_last=False)
+    pool = make_pool(device, 1, skip_topk_layers=(False, False))
     cache = pool.glm_index_cache
     layers = []
     for layer_id in range(2):
@@ -377,11 +375,26 @@ def test_decode_entrypoint_with_live_key_updates(
     device, ratio, layer_ahead, monkeypatch
 ):
     from sglang.kernels.ops.quantization import act_quant_triton
+    from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+        _finish_absorb_output,
+    )
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
     # Use small projections to exercise the indexer entry points, writer,
     # KPool gate/APE/tail kernel, CPU selector and graph without a checkpoint.
-    pool = make_pool(device, ratio, skip_last=not layer_ahead)
+    pattern = "FSSFSFFS"
+    config = SimpleNamespace(
+        architectures=[
+            "GlmMoeDsaForCausalLM" if ratio == 1 else "Glm5NextForConditionalGeneration"
+        ],
+        index_topk=ratio,
+        indexer_types=["shared" if kind == "S" else "full" for kind in pattern]
+        if ratio == 1
+        else None,
+        index_topk_pattern=pattern if ratio == 4 else None,
+    )
+    skip = [dsa_layer_skips_topk(config, i) for i in range(len(pattern))]
+    pool = make_pool(device, ratio, skip_topk_layers=skip)
     fb = SimpleNamespace(
         forward_mode=ForwardMode.DECODE,
         req_pool_indices=torch.tensor([1], device=device),
@@ -404,13 +417,18 @@ def test_decode_entrypoint_with_live_key_updates(
     cls = module.IndexerKPool if ratio == 4 else module.Indexer
     index = object.__new__(cls)
     torch.nn.Module.__init__(index)
-    index.layer_id, index.index_topk = 0, ratio
+    index.index_topk = ratio
     index.block_size, index.scale_fmt, index.alt_stream = 128, None, None
+    index.n_heads, index.head_dim = 1, 128
+    index.wq_b = lambda latent: (latent, None)
+    index.skip_rope = True
+    index._get_k_bf16 = lambda hidden, positions: hidden
     q = torch.zeros(1, 1, 128, dtype=torch.bfloat16, device=device)
     q[:, :, 0] = 1
     x = torch.zeros(1, 128, dtype=torch.bfloat16, device=device)
     weights = torch.ones(1, 1, device=device)
     if ratio == 4:
+        monkeypatch.setattr(module, "rotate_activation", lambda query: query)
         index.index_kpool = 4
         index.index_kpool_compress_gate = torch.zeros(
             128, 128, device=device, dtype=x.dtype
@@ -420,6 +438,7 @@ def test_decode_entrypoint_with_live_key_updates(
         index._get_q_k_bf16 = lambda latent, hidden, *args: (q, hidden, None, None)
         index._resolve_head_gate_weights = lambda *args: weights
     else:
+        index.use_aiter_fused_fp8_writer = index.apply_hadamard = False
         index.use_dsa_indexer_fusion = False
         index.weights_proj = SimpleNamespace(set_lora=False)
         index._get_q_k_bf16 = lambda latent, hidden, *args: (q, hidden, None)
@@ -427,39 +446,47 @@ def test_decode_entrypoint_with_live_key_updates(
         index._get_logits_head_gate = lambda *args: weights
     pos = torch.zeros(1, dtype=torch.int64, device=device)
     result = torch.empty((1, 2 * ratio - 1), dtype=torch.int32, device=device)
+    layers = []
+    layer_inputs = [torch.full_like(x, -i - 1) for i in range(len(pattern))]
+    layer_inputs[5].zero_()
+    layer_inputs[5][:, 0] = 1
+    layer_inputs[6] = x
+    for i, shared in enumerate(skip):
+        attn = object.__new__(DeepseekV2AttentionMLA)
+        torch.nn.Module.__init__(attn)
+        attn.layer_id, attn.skip_topk, attn.is_nextn = i, shared, False
+        attn.next_skip_topk = dsa_layer_skips_topk(config, i + 1)
+        attn.o_proj = lambda output: (output, None)
+        layers.append(SimpleNamespace(self_attn=attn))
+        if shared:
+            # Use a sentinel to exercise IndexShare independently of module presence.
+            attn.indexer = SimpleNamespace(layer_id=i) if i == 1 else None
+            continue
+        attn.indexer = copy.deepcopy(index)
+        attn.indexer.layer_id = i
+        attn.q_a_proj = Mock(side_effect=lambda hidden: (2 * hidden, None))
+        attn.q_a_layernorm = torch.nn.Identity()
+        if layer_ahead and i:
+            attn.indexer._get_q_k_bf16 = Mock(
+                side_effect=AssertionError("rescored real Q")
+            )
     if layer_ahead:
-        source_x = torch.zeros_like(x)
-        source_x[:, 0] = 1
-        target = torch.nn.Module()
-        target.layer_id = 1
-        target.q_a_proj = lambda hidden: (2 * hidden, None)
-        target.q_a_layernorm = torch.nn.Identity()
-        target.indexer = copy.deepcopy(index)
-        target.indexer.layer_id = 1
-        target.indexer.n_heads, target.indexer.head_dim = 1, 128
-        target.indexer.wq_b = lambda latent: (latent, None)
-        target.indexer.skip_rope = True
-        if ratio == 4:
-            monkeypatch.setattr(module, "rotate_activation", lambda query: query)
-        else:
-            target.indexer.use_aiter_fused_fp8_writer = False
-            target.indexer.apply_hadamard = False
-        target.indexer._get_k_bf16 = lambda hidden, positions: hidden
-        target.indexer._get_q_k_bf16 = Mock(
-            side_effect=AssertionError("rescored real Q")
-        )
-        target.predict_index_query = partial(
-            DeepseekV2AttentionMLA.predict_index_query, target
-        )
-        index.next_index_attention = weakref.ref(target)
+        link_index_prediction_layers(layers)
 
     def step():
         model_pos = pos.expand(3, -1) if ratio == 4 else pos
-        if layer_ahead:
-            index.forward_cuda(source_x, q, model_pos, fb, 0)
-            result.copy_(target.indexer.forward_cuda(x, q, model_pos, fb, 1))
-        else:
-            result.copy_(index.forward_cuda(x, q, model_pos, fb, 0))
+        carried = None
+        for layer, hidden in zip(layers, layer_inputs):
+            attn = layer.self_attn
+            if attn.should_run_indexer(carried):
+                indices = attn.indexer.forward_cuda(
+                    hidden, q, model_pos, fb, attn.layer_id
+                )
+            else:
+                assert carried is not None
+                indices = carried
+            _, carried = _finish_absorb_output(attn, hidden, None, indices)
+        result.copy_(indices)
 
     def inputs(length, value):
         x[:, 0].fill_(value)
@@ -501,6 +528,15 @@ def test_decode_entrypoint_with_live_key_updates(
                     range(full * 4, length)
                 )
                 assert selected == expected + [-1] * (len(selected) - len(expected))
+
+    layers[0].self_attn.q_a_proj.assert_not_called()
+    for source, target in ((0, 3), (3, 5), (5, 6)):
+        calls = layers[target].self_attn.q_a_proj.call_args_list
+        if layer_ahead:
+            assert calls and all(call.args[0] is layer_inputs[source] for call in calls)
+        else:
+            assert not calls
+    assert getattr(fb, "index_prediction", None) is None
 
 
 def test_hisparse_attention_preserves_flash_tail_and_scheduler_width():
