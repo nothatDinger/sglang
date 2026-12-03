@@ -1964,7 +1964,7 @@ class TestSWAPoolFloor(CustomTestCase):
 
         runner = _make_model_runner(
             self,
-            num_layers=4,
+            num_layers=6,
             page_size=256,
             sliding_window_size=128,
             max_running_requests=2,
@@ -1974,7 +1974,7 @@ class TestSWAPoolFloor(CustomTestCase):
         runner.kv_cache_dtype_str = "fp8_e4m3"
         cfg = runner.model_config
         cfg.qk_nope_head_dim, cfg.index_head_dim, cfg.window_size = 448, 128, 128
-        cfg.compress_ratios = [0, 4, 4, 128]
+        cfg.compress_ratios = [0, 4, 4, 128, 4, 4]
         cfg.hf_config.architectures = ["DeepseekV4ForCausalLM"]
         cfg.hf_config.model_type, cfg.hf_config.hidden_size = "deepseek_v4", 4096
         cfg.hf_config.kv_source_layer_ids = []
@@ -1993,6 +1993,7 @@ class TestSWAPoolFloor(CustomTestCase):
                     offload = DSV4PoolConfigurator(runner)
                 with envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(True):
                     resident = DSV4PoolConfigurator(runner)
+                self.assertEqual(offload.index_staging_bytes_per_page, 2 * 64 * 132 + 8)
                 self.assertEqual(offload.indexer_bytes_per_token, 0)
                 self.assertEqual(resident.indexer_bytes_per_token, 132)
                 self.assertEqual(
@@ -2000,7 +2001,7 @@ class TestSWAPoolFloor(CustomTestCase):
                 )
                 self.assertEqual(
                     resident.bytes_per_full_token - offload.bytes_per_full_token,
-                    2 * 132 / 4,
+                    (4 - 2) * 132 / 4 - 8 / 256,
                 )
                 before = resident.calculate_pool_sizes(budget, 256)
                 after = offload.calculate_pool_sizes(budget, 256)

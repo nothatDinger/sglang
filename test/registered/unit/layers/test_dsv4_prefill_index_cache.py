@@ -4,7 +4,7 @@ import gc
 import pickle
 import weakref
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -14,6 +14,7 @@ from sglang.kernels.ops.kvcache import dsv4_index_k_cache as copy_kernel
 from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
 from sglang.srt.layers.attention.dsv4.compressor_v2 import CompressorBackendMixin
 from sglang.srt.layers.attention.dsv4.cpu_indexer import cpu_index_topk
+from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
 from sglang.srt.layers.attention.dsv4.indexer import FP8_DTYPE, C4IndexerBackendMixin
 from sglang.srt.layers.attention.dsv4.prefill_index_cache import request_index_caches
 from sglang.srt.managers.schedule_batch import ReqKvInfo
@@ -36,10 +37,22 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-s
 def device(request):
     if request.param == "cpu":
         # Exercise the same strided copies and sentinel masks on CPU CI.
-        with patch.object(
-            copy_kernel,
-            "_copy_index_rows",
-            InterpretedFunction(copy_kernel._copy_index_rows.fn),
+        with (
+            patch.object(
+                copy_kernel,
+                "_copy_index_rows",
+                InterpretedFunction(copy_kernel._copy_index_rows.fn),
+            ),
+            patch.object(
+                copy_kernel,
+                "_collect_index_pages",
+                InterpretedFunction(copy_kernel._collect_index_pages.fn),
+            ),
+            patch.object(
+                copy_kernel,
+                "_load_index_pages",
+                InterpretedFunction(copy_kernel._load_index_pages.fn),
+            ),
         ):
             yield torch.device("cpu")
         return
@@ -261,7 +274,7 @@ def test_retract_and_request_row_reuse(device):
     assert torch.count_nonzero(f.append(next_req)[0][0]) == 0
 
 
-def test_all_layers_live_until_final_prefill_and_cpu_decode_uses_their_backups(device):
+def test_all_layers_live_until_final_prefill_and_host_backups_can_be_scored(device):
     pools = [IndexFixture(device), IndexFixture(device)]
     refs = []
     for end, size, final in ((253, 253, False), (264, 11, True)):
@@ -310,18 +323,22 @@ def test_all_layers_live_until_final_prefill_and_cpu_decode_uses_their_backups(d
         assert positions[0].sort().values.tolist() == expected
 
 
-def test_prefill_compressor_writes_device_decode_writes_host(device):
+def test_compressor_appends_to_the_scoring_buffer_and_updates_host(device):
     f = IndexFixture(device)
     batch = f.batch([0], [12], [12], [True])
     compressor = Mock(is_in_indexer=True, ratio=4)
     backend = CompressorBackendMixin()
     backend.token_to_kv_pool = Mock(offload_c4_indexer=True, uniform_fp8=False)
+    pool = backend.token_to_kv_pool
+    pool.sources_by_ratio = {4: [3]}
+    pool.layer_mapping = {3: SimpleNamespace(compress_layer_id=0)}
+    staging = DecodeIndexCache([f.mapped], f.page)
     backend.token_to_kv_pool.get_index_k_page_size.return_value = f.page
     backend.token_to_kv_pool.get_index_k_with_scale_buffer.return_value = f.mapped[0]
     backend.enable_deepseek_v4_fp4_indexer = False
     backend.forward_metadata = SimpleNamespace(
         core_metadata=SimpleNamespace(c4_out_loc=batch.host_out_loc),
-        indexer_metadata=SimpleNamespace(prefill_index=batch),
+        indexer_metadata=SimpleNamespace(prefill_index=batch, decode_index=None),
     )
 
     def compress(**kwargs):
@@ -337,7 +354,13 @@ def test_prefill_compressor_writes_device_decode_writes_host(device):
         written = backend._forward_compress_all_in_one.call_args.kwargs
         if mode.is_decode():
             assert written["out_loc"] is batch.host_out_loc
-            assert written["kv_cache"].data_ptr() == f.mapped[0].data_ptr()
+            assert written["kv_cache"].data_ptr() == staging.buffers(0)[0].data_ptr()
+            torch.get_device_module(device).synchronize()
+            dest = batch.host_out_loc[batch.host_out_loc > 0]
+            for actual, expected in zip(
+                f.rows(f.host, dest.cpu()), f.rows(staging.buffers(0), dest)
+            ):
+                torch.testing.assert_close(actual, expected)
         else:
             layer = (id(backend.token_to_kv_pool), 3)
             scored = batch.take_for_scoring(layer)
@@ -348,4 +371,74 @@ def test_prefill_compressor_writes_device_decode_writes_host(device):
                 != f.mapped[0].data_ptr()
             )
             batch.finish_layer(layer)
-            backend.forward_metadata.indexer_metadata.prefill_index = None
+            meta = backend.forward_metadata.indexer_metadata
+            meta.prefill_index = None
+            meta.decode_index = staging
+            table = torch.tensor([[f.physical[0][0]]], device=device, dtype=torch.int32)
+            # The write must restore rows to their canonical host addresses.
+            f.mapped[0].view(torch.uint8).zero_()
+            staging.start_step(pool, table, table.new_tensor([3]))
+
+
+@pytest.mark.parametrize(
+    "fp4,shuffle,split",
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, False, True),
+    ],
+)
+def test_decode_stages_only_live_pages_and_reuses_two_slots(
+    device, fp4, shuffle, split
+):
+    layers = [IndexFixture(device, fp4, shuffle, split) for _ in range(5)]
+    global_ids = [2, 5, 6, 8, 11]
+    pool = SimpleNamespace(sources_by_ratio={4: global_ids}, wait_layer_transfer=Mock())
+    staging = DecodeIndexCache([f.mapped for f in layers], 64)
+    assert len(staging.slots) == 2
+    table = torch.tensor(
+        [[7, 2, -1], [7, 12, 10], [4, -1, -1]], dtype=torch.int32, device=device
+    )
+    lengths = table.new_tensor([65, 64, 0])
+    # Page 7 is shared. The tail of each row can contain valid but unrelated
+    # page IDs. Only pages 2 and 7 may transfer this step.
+    for i, f in enumerate(layers):
+        for buf in f.mapped:
+            buf.view(torch.uint8).fill_(i + 1)
+    staging.start_step(pool, table, lengths)
+    assert pool.wait_layer_transfer.call_args_list == [call(2), call(5)]
+
+    loc = table.new_tensor([2 * 64, 0])
+    observations = []
+    for layer, f in enumerate(layers):
+        slot = staging.acquire(layer)
+        assert slot is staging.slots[layer % 2]
+        observations.append([buf.view(torch.uint8)[[2, 7, 12]].clone() for buf in slot])
+        f.write(slot, loc[:1], loc[:1] + layer)
+        staging.back_up(layer, loc, fp4=fp4, preshuffle=shuffle)
+        staging.release(pool, layer)
+    assert pool.wait_layer_transfer.call_args_list == [call(i) for i in global_ids]
+    torch.get_device_module(device).synchronize()
+    assert sorted(staging.pages[: staging.count.item()].tolist()) == [2, 7]
+    for layer, (f, parts) in enumerate(zip(layers, observations)):
+        for observed, host in zip(parts, f.host):
+            assert torch.all(observed[:2] == layer + 1)
+            assert torch.all(observed[2] == 0)
+            assert torch.all(host[0] == layer + 1)
+            assert torch.all(host[7] == layer + 1)
+        # Compare the entire page, including untouched rows and adjacent scales.
+        ref = tuple(torch.full_like(buf, layer + 1) for buf in f.host)
+        f.write(ref, loc[:1].cpu(), loc[:1].cpu() + layer)
+        for actual, expected in zip(f.host, ref):
+            torch.testing.assert_close(actual, expected)
+
+    # A new batch reuses physical page 12 and sees its own live host contents.
+    table[0, 0] = 12
+    lengths.copy_(lengths.new_tensor([1, 0, 0]))
+    staging.start_step(pool, table, lengths)
+    for layer, f in enumerate(layers):
+        slot = staging.acquire(layer)
+        assert torch.all(slot[0][12].view(torch.uint8) == layer + 1)
+        staging.release(pool, layer)
+    assert staging.count.item() == 1

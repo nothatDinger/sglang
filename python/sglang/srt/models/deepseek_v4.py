@@ -1960,14 +1960,9 @@ class MQALayer(MqaAttentionBase):
         stream_kv = self.alt_streams[0]
         stream_compressor = self.alt_streams[1]
         stream_indexer = self.alt_streams[2]
-        run_indexer_on_side_stream = self.indexer is not None and not (
-            forward_batch.forward_mode.is_decode()
-            and attn_backend.forward_metadata.indexer_metadata.cpu_decode
-        )
-
         stream_kv.wait_stream(current_stream)
         stream_compressor.wait_stream(current_stream)
-        if run_indexer_on_side_stream:
+        if self.indexer is not None:
             stream_indexer.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
@@ -1978,7 +1973,7 @@ class MQALayer(MqaAttentionBase):
             qkv_a_ready = current_stream.record_event()
 
         q_lora, q_for_wqb = self._compute_q_a(x_linear, qkv_a=qkv_a)
-        if run_indexer_on_side_stream:
+        if self.indexer is not None:
             q_lora_ready = current_stream.record_event()
             with torch.cuda.stream(stream_indexer):
                 self.indexer(
@@ -2007,17 +2002,8 @@ class MQALayer(MqaAttentionBase):
         q = self._compute_q_b(q_for_wqb, positions, q_out)
         current_stream.wait_stream(stream_kv)
         current_stream.wait_stream(stream_compressor)
-        if run_indexer_on_side_stream:
+        if self.indexer is not None:
             current_stream.wait_stream(stream_indexer)
-        elif self.indexer is not None:
-            # Hand off the indexer's Q on the capture stream before its key writer.
-            self.indexer(
-                x=x,
-                q_lora=q_lora,
-                forward_batch=forward_batch,
-                attn_backend=attn_backend,
-                enable_multi_stream=True,
-            )
         del qkv_a
 
         return q
@@ -2205,15 +2191,8 @@ class MQALayer(MqaAttentionBase):
 
         current_stream = torch.cuda.current_stream()
         stream_compressor = self.alt_streams[0]
-        cpu_indexer = (
-            self.indexer is not None
-            and forward_batch.forward_mode.is_decode()
-            and attn_backend.forward_metadata.indexer_metadata.cpu_decode
-        )
         stream_indexer_compressor = (
-            self.alt_streams[1]
-            if len(self.alt_streams) > 1 and not cpu_indexer
-            else None
+            self.alt_streams[1] if len(self.alt_streams) > 1 else None
         )
 
         if self.compressor is not None:
@@ -2309,7 +2288,7 @@ class MQALayer(MqaAttentionBase):
                 q_lora=q_lora,
                 forward_batch=forward_batch,
                 attn_backend=attn_backend,
-                skip_compressor=not cpu_indexer,
+                skip_compressor=stream_indexer_compressor is not None,
             )
         elif self.compressor is not None:
             current_stream.wait_stream(stream_compressor)

@@ -1642,7 +1642,6 @@ class DeepseekV4AttnBackend(
         compress_ratio: int = 4,
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
-        cpu_decode: bool = False,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -1669,8 +1668,6 @@ class DeepseekV4AttnBackend(
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
         return PagedIndexerMetadata(
             page_size=self.page_size,
-            cpu_decode=cpu_decode,
-            cpu_write_locs=core_attn_metadata.c4_out_loc if cpu_decode else None,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
             page_table=page_table,
             compressed_seq_lens=c_seq_lens,
@@ -2525,9 +2522,7 @@ class DeepseekV4AttnBackend(
             need_compress=True,
         )
         indexer_metadata = (
-            self.init_forward_metadata_indexer(
-                core_attn_metadata, cpu_decode=self.token_to_kv_pool.offload_c4_indexer
-            )
+            self.init_forward_metadata_indexer(core_attn_metadata)
             if self.has_c4
             else None
         )
@@ -2664,6 +2659,8 @@ class DeepseekV4AttnBackend(
             self.forward_metadata = self.make_forward_metadata_from_raw_decode(
                 raw_metadata=self.forward_metadata,
             )
+            if forward_batch.forward_mode.is_decode():
+                self._prepare_decode_index_cache(self.forward_metadata.indexer_metadata)
             self.tail_forward_metadata = None
 
         metadata = self.forward_metadata

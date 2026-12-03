@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import logging
 import warnings
-from dataclasses import InitVar, dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Iterator, List, Optional
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsv4.cpu_indexer import CPUDecodeIndexer
+from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
 from sglang.srt.layers.attention.dsv4.prefill_index_cache import PrefillIndexBatch
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.layers.attention.mqa_logits_utils import (
@@ -227,9 +227,7 @@ class PagedIndexerMetadata:
     rows_per_request: int = 1
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
-    cpu_decode: bool = False
-    cpu_write_locs: InitVar[Optional[torch.Tensor]] = None
-    cpu_indexer: Optional[CPUDecodeIndexer] = field(
+    decode_index: Optional[DecodeIndexCache] = field(
         init=False, repr=False, default=None
     )
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
@@ -256,15 +254,7 @@ class PagedIndexerMetadata:
         init=False, repr=False, default=None
     )
 
-    def __post_init__(self, cpu_write_locs):
-        if self.cpu_decode:
-            self.cpu_indexer = CPUDecodeIndexer(self.compressed_page_size)
-            self.cpu_indexer.prepare(
-                self.page_table, self.compressed_seq_lens, cpu_write_locs
-            )
-            self.deep_gemm_metadata = None
-            self.topk_metadata = torch.empty(0, device="cpu")
-            return
+    def __post_init__(self):
         if (
             is_hip() or is_xpu() or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ) and not self.force_deep_gemm_metadata:
@@ -452,7 +442,7 @@ class PagedIndexerMetadata:
             "rows_per_chunk",
             "mqa_logits_budget_bytes",
             "topk_metadata_chunks",
-            "cpu_indexer",
+            "decode_index",
             "hisparse_prefill_shard",
             "prefill_index",
         ]
@@ -468,7 +458,6 @@ class PagedIndexerMetadata:
                 "use_topk_v2",
                 "rows_per_request",
                 "deep_gemm_varlen",
-                "cpu_decode",
             ],
             copy_fields=copy_fields,
             assign_fields=assign_fields,

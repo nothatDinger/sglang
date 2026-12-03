@@ -37,6 +37,7 @@ from sglang.kernels.ops.kvcache.dsv4_c128_cleanup import (
 from sglang.kernels.ops.kvcache.dsv4_main_kv_store import NopeFp8RopeBf16Pack
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
 from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
 from sglang.srt.mem_cache.base_hisparse_memory_pool import (
     HiSparseDevicePoolMappingMixin,
@@ -595,6 +596,7 @@ class DeepSeekV4IndexerPool(KVCache):
         self.use_fp4_indexer = use_fp4_indexer
         self.uses_aiter_fp4_layout = _is_hip and self.use_fp4_indexer
         self.offload_to_cpu = offload_to_cpu
+        self.decode_index: Optional[DecodeIndexCache] = None
         self.host_buffers: List[torch.Tensor] = []
         # Low-ratio pools round to nearest even; c4 keeps threshold rounding.
         self.index_k_rne = False
@@ -647,11 +649,24 @@ class DeepSeekV4IndexerPool(KVCache):
                         for _ in range(self.layer_num)
                     ]
                     self.index_k_with_scale_buffer = None
-                    return
+                else:
+                    self.index_k_with_scale_buffer = [
+                        allocate((num_pages, page_bytes)) for _ in range(self.layer_num)
+                    ]
 
-                self.index_k_with_scale_buffer = [
-                    allocate((num_pages, page_bytes)) for _ in range(self.layer_num)
-                ]
+                if self.offload_to_cpu and self.layer_num:
+                    layers = (
+                        list(
+                            zip(
+                                self.index_k_payload_buffer,
+                                self.index_k_scale_buffer,
+                                strict=True,
+                            )
+                        )
+                        if self.uses_aiter_fp4_layout
+                        else [(buf,) for buf in self.index_k_with_scale_buffer]
+                    )
+                    self.decode_index = DecodeIndexCache(layers, self.page_size)
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError()

@@ -1,4 +1,4 @@
-"""C4 index-key page layouts shared by the prefill backup and CPU decode."""
+"""Paged C4 index-key transfers between host storage and device scoring buffers."""
 
 import torch
 import triton
@@ -99,3 +99,96 @@ def copy_index_rows(
             scales.size(3),
             16,
         )
+
+
+def copy_packed_index_rows(
+    src_buffers, dst_buffers, src_slots, dst_slots, page_size, *, fp4, preshuffle
+):
+    def views(buffers):
+        return index_key_views(
+            buffers[0].view(torch.uint8),
+            buffers[1] if len(buffers) == 2 else None,
+            page_size,
+            fp4,
+            preshuffle,
+        )
+
+    copy_index_rows(
+        views(src_buffers), views(dst_buffers), src_slots, dst_slots, page_size
+    )
+
+
+@triton.jit
+def _collect_index_pages(
+    table,
+    lengths,
+    seen,
+    pages,
+    count,
+    columns,
+    capacity,
+    row_stride,
+    col_stride,
+    len_stride,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    length = tl.load(lengths + req * len_stride)
+    visible = (cols < columns) & (cols * PAGE < length)
+    ids = tl.load(table + req * row_stride + cols * col_stride, visible, other=-1)
+    valid = (ids >= 0) & (ids < capacity)
+    # A shared prefix appears only once in the transfer list. Padding and
+    # stale page-table entries past a request's length never touch the cache.
+    previous = tl.atomic_xchg(seen + ids, 1, mask=valid, sem="relaxed")
+    take = valid & (previous == 0)
+    destinations = tl.atomic_add(
+        count + tl.full((BLOCK,), 0, tl.int32), 1, mask=take, sem="relaxed"
+    )
+    tl.store(pages + destinations, ids, mask=take)
+
+
+def collect_index_pages(table, lengths, page_size, seen, pages, count):
+    """Build the unique physical page list once per decode step, on device."""
+    seen.zero_()
+    count.zero_()
+    if table.numel():
+        rows, columns = table.shape
+        lengths = lengths.view(-1)
+        assert lengths.numel() == rows
+        _collect_index_pages[(rows, triton.cdiv(columns, 64))](
+            table,
+            lengths,
+            seen,
+            pages,
+            count,
+            columns,
+            pages.numel(),
+            *table.stride(),
+            lengths.stride(0),
+            page_size,
+            64,
+        )
+
+
+@triton.jit
+def _load_index_pages(src, dst, pages, count, WORDS: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    num_pages = tl.load(count)
+    for i in range(tl.program_id(0), num_pages, tl.num_programs(0)):
+        page = tl.load(pages + i).to(tl.int64)
+        pos = page * WORDS + offsets
+        data = tl.load(src + pos, mask=offsets < WORDS, other=0)
+        tl.store(dst + pos, data, mask=offsets < WORDS)
+
+
+def load_index_pages(src, dst, pages, count):
+    """Gather complete packed rows from mapped host memory on the current stream."""
+    src = src.view(torch.uint8).view(torch.int32)
+    dst = dst.view(torch.uint8).view(torch.int32)
+    words = src[0].numel()
+    # Bound the number of copy CTAs sharing the device with the active indexer.
+    _load_index_pages[(min(32, pages.numel()),)](
+        src, dst, pages, count, words, triton.next_power_of_2(words)
+    )

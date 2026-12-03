@@ -2209,12 +2209,12 @@ class Envs:
     # bf16 logits vary with the tile's row count, so picks near the selection
     # floor can differ there.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
-    # Keep Flash C4 index keys and decode scoring on device under HiSparse.
+    # Keep all Flash C4 index layers resident on device under HiSparse.
     SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD = EnvBool(False)
     # Auto for GLM-5.3 checkpoints. An explicit value also identifies renamed
     # local checkpoints sharing GlmMoeDsaForCausalLM with earlier GLM models.
     SGLANG_GLM_INDEX_OFFLOAD = EnvBool(None)
-    # OpenMP threads per rank for HiSparse C4 decode scoring. Zero divides the
+    # OpenMP threads per rank for HiSparse CPU index scoring. Zero divides the
     # available CPU budget among this node's model workers.
     SGLANG_DSV4_CPU_INDEXER_THREADS = EnvInt(0)
     # Split eager CUDA prefill query rows across attention-TP workers when

@@ -816,9 +816,6 @@ class C4IndexerBackendMixin:
         core_metadata = metadata.core_metadata
 
         assert isinstance(indexer_metadata, PagedIndexerMetadata)
-        cpu_indexer = indexer_metadata.cpu_indexer
-        # The offloaded writer belongs in the segment after the query handoff.
-        skip_prepare_compressor = skip_compressor or cpu_indexer is not None
         use_aiter_fp4 = c4_indexer.use_fp4_indexer and is_hip()
 
         positions = core_metadata.positions
@@ -844,7 +841,7 @@ class C4IndexerBackendMixin:
                 forward_batch=forward_batch,
                 alt_streams=alt_streams,
                 q_lora_ready=q_lora_ready,
-                skip_compressor=skip_prepare_compressor,
+                skip_compressor=skip_compressor,
             )
         else:
             assert q_lora_ready is None
@@ -854,7 +851,7 @@ class C4IndexerBackendMixin:
                 c4_indexer=c4_indexer,
                 positions=positions,
                 forward_batch=forward_batch,
-                skip_compressor=skip_prepare_compressor,
+                skip_compressor=skip_compressor,
                 q_lora_quant=q_lora_quant,
             )
 
@@ -882,47 +879,20 @@ class C4IndexerBackendMixin:
                 : c4_sparse_page_indices.size(0)
             ]
 
-        if cpu_indexer is not None:
-            assert hisparse_decode and raw_indices is not None
-            cpu_indexer.stage_query(
+        try:
+            self._score_c4_indexer_on_device(
+                c4_indexer,
+                forward_batch,
                 q_indexer,
                 weights,
-                token_to_kv_pool,
-                c4_indexer.layer_id,
-                forward_batch.req_pool_indices.numel(),
-                raw_indices.shape,
-            )
-            if not skip_compressor:
-                self.forward_indexer_compressor(
-                    x=x,
-                    forward_batch=forward_batch,
-                    layer_id=c4_indexer.layer_id,
-                    compressor=c4_indexer.compressor,
-                )
-            cpu_indexer.write_topk(
+                c4_sparse_page_indices,
                 raw_indices,
-                fp8_dtype=FP8_DTYPE,
-                preshuffle=aiter_can_use_preshuffle_paged_mqa(),
-                weight_scale=c4_indexer.weight_scale,
             )
-            # Keep the graph pool's Q and weights live across the writer segment
-            # until the CPU has consumed their copies from the transfer stream.
-            del q_indexer, weights
-        else:
-            try:
-                self._score_c4_indexer_on_device(
-                    c4_indexer,
-                    forward_batch,
-                    q_indexer,
-                    weights,
-                    c4_sparse_page_indices,
-                    raw_indices,
+        finally:
+            if indexer_metadata.prefill_index is not None:
+                indexer_metadata.prefill_index.finish_layer(
+                    (id(token_to_kv_pool), c4_indexer.layer_id)
                 )
-            finally:
-                if indexer_metadata.prefill_index is not None:
-                    indexer_metadata.prefill_index.finish_layer(
-                        (id(token_to_kv_pool), c4_indexer.layer_id)
-                    )
 
         if hisparse_coordinator is not None:
             if hisparse_decode:
@@ -950,6 +920,18 @@ class C4IndexerBackendMixin:
                 c4_indexer.layer_id
             ].compress_layer_id
             indexer_capturer.capture(compress_layer_id, raw_indices)
+
+    def _prepare_decode_index_cache(
+        self, metadata: Optional[PagedIndexerMetadata]
+    ) -> None:
+        pool = self.token_to_kv_pool
+        if metadata is not None and pool.offload_c4_indexer:
+            staging = pool.c4_indexer_kv_pool.decode_index
+            if staging is not None:  # PP stages can own zero CSA layers.
+                metadata.decode_index = staging
+                staging.start_step(
+                    pool, metadata.page_table, metadata.compressed_seq_lens
+                )
 
     def _prepare_prefill_index_cache(
         self,
@@ -1058,6 +1040,11 @@ class C4IndexerBackendMixin:
             if mirror is not None
             else None
         )
+        if indexer_metadata.decode_index is not None:
+            local_layer = self.token_to_kv_pool.layer_mapping[
+                c4_indexer.layer_id
+            ].compress_layer_id
+            buffers = indexer_metadata.decode_index.buffers(local_layer)
         num_rows, topk = c4_sparse_page_indices.shape
         shard = self._hisparse_prefill_shard(
             forward_batch, c4_indexer, indexer_metadata, num_rows, topk
@@ -1220,6 +1207,11 @@ class C4IndexerBackendMixin:
             logits: torch.Tensor,
             topk_plan: Optional[torch.Tensor] = None,
         ) -> None:
+            if indexer_metadata.decode_index is not None and rows.stop == query_rows:
+                local_layer = token_to_kv_pool.layer_mapping[
+                    c4_indexer.layer_id
+                ].compress_layer_id
+                indexer_metadata.decode_index.release(token_to_kv_pool, local_layer)
             row_raw_indices = raw_indices[rows] if raw_indices is not None else None
             if self.dsa_topk_backend.is_torch():
                 topk_transform_pytorch_vectorized(

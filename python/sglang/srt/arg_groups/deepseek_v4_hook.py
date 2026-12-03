@@ -145,27 +145,13 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         graph = with_phase(
             cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
         )
-        # Each CSA layer runs CPU TopK between the GPU index-K write and swap-in.
-        backend = Backend.BREAKABLE
-        if (
-            str(cfg.device).partition(":")[0] == "xpu"
-            and cfg.enable_memory_saver
-            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
-        ):
-            # The memory saver's pauseable segment capture requires torch.cuda.graph.
-            backend = Backend.DISABLED
-        if graph.decode.backend != Backend.DISABLED:
-            graph = with_phase(graph, Phase.DECODE, backend=backend)
         if graph != cfg.cuda_graph_config:
             declare_resolution(
                 server_args,
                 "apply_deepseek_v4_defaults",
                 cuda_graph_config=graph,
             )
-            logger.info(
-                "HiSparse C4 index cache selected eager prefill and decode graph backend '%s'.",
-                graph.decode.backend,
-            )
+            logger.info("HiSparse C4 index cache selected eager prefill.")
 
     if cfg.dsv4_attn_backend == "auto":
         declare_resolution(

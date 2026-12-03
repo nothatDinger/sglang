@@ -1093,7 +1093,6 @@ class DeepseekV4HipRadixBackend(
         *,
         compress_ratio: int = 4,
         is_prefill: bool = False,
-        cpu_decode: bool = False,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -1127,8 +1126,6 @@ class DeepseekV4HipRadixBackend(
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
         return PagedIndexerMetadata(
             page_size=self.page_size,
-            cpu_decode=cpu_decode,
-            cpu_write_locs=core_attn_metadata.c4_out_loc if cpu_decode else None,
             compressed_page_size=self.token_to_kv_pool.get_index_k_page_size(
                 compress_ratio
             ),
@@ -1618,9 +1615,7 @@ class DeepseekV4HipRadixBackend(
         )
         self._attach_unified_kv_decode_streams(core_attn_metadata, req_pool_indices)
         indexer_metadata = (
-            self.init_forward_metadata_indexer(
-                core_attn_metadata, cpu_decode=self.token_to_kv_pool.offload_c4_indexer
-            )
+            self.init_forward_metadata_indexer(core_attn_metadata)
             if need_compress and self.has_c4
             else None
         )
@@ -1700,6 +1695,8 @@ class DeepseekV4HipRadixBackend(
             self.forward_metadata = self.make_forward_metadata_from_raw_decode(
                 raw_metadata=self.forward_metadata,
             )
+            if forward_batch.forward_mode.is_decode():
+                self._prepare_decode_index_cache(self.forward_metadata.indexer_metadata)
         elif isinstance(self.forward_metadata, DSV4RawDSparkDraftMetadata):
             raw = self.forward_metadata
             # Graph path only: the page table is sized for the capture maximum.
@@ -1821,11 +1818,6 @@ class DeepseekV4HipRadixBackend(
         # Decode's schedule builder is capture-safe (the workspace pins its scratch);
         # prefill/target-verify's is not, see _refresh_fp4_prefill_workspace. The
         # row-group workspace has no schedule, so target-verify builds it here too.
-        if (
-            self._fp4_workspaces_enabled(metadata)
-            and metadata.indexer_metadata.cpu_decode
-        ):
-            return
         rowgroup_rows = self._fp4_c4_rowgroup_rows(metadata, forward_batch)
         if rowgroup_rows is not None:
             from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (

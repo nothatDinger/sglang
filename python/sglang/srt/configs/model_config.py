@@ -481,7 +481,7 @@ def is_deepseek_v4(config) -> bool:
 
 
 def supports_dsv4_indexer_offload(config, device: str) -> bool:
-    """Select host C4 index storage and CPU decode scoring when HiSparse is on."""
+    """Select host C4 index storage and double-buffered GPU decode scoring when HiSparse is on."""
     # Flash and Pro share an architecture name. Use the checkpoint geometry
     # so local, renamed and quantized Flash checkpoints follow the same path.
     return (

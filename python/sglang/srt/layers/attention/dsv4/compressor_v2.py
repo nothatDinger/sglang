@@ -199,9 +199,23 @@ class CompressorBackendMixin:
         kv_scale_cache = None
         fp8_2buff = False
         kv_cache_rope = None
+        index_metadata = (
+            self.forward_metadata.indexer_metadata
+            if compressor.is_in_indexer
+            and compressor.ratio == 4
+            and getattr(token_to_kv_pool, "offload_c4_indexer", False)
+            else None
+        )
+        staging = index_metadata.decode_index if index_metadata is not None else None
+        mirror = index_metadata.prefill_index if index_metadata is not None else None
         if compressor.is_in_indexer:
             page_size = token_to_kv_pool.get_index_k_page_size(compressor.ratio)
-            if use_hip_fp4:
+            if staging is not None:
+                local_layer = token_to_kv_pool.layer_mapping[layer_id].compress_layer_id
+                buffers = staging.acquire(local_layer)
+                kv_cache = buffers[0]
+                kv_scale_cache = buffers[1] if use_hip_fp4 else None
+            elif use_hip_fp4:
                 kv_cache = token_to_kv_pool.get_index_k_fp4_payload_buffer(layer_id)
                 kv_scale_cache = token_to_kv_pool.get_index_k_fp4_scale_buffer(layer_id)
             else:
@@ -227,13 +241,6 @@ class CompressorBackendMixin:
             kv_layout = token_to_kv_pool.get_extra_key_layout(layer_id)
             if hasattr(compress_kv_pool, "translate_loc_to_hisparse_device"):
                 out_loc = compress_kv_pool._translate_loc_to_hisparse_device(out_loc)
-        mirror = (
-            self.forward_metadata.indexer_metadata.prefill_index
-            if compressor.is_in_indexer
-            and compressor.ratio == 4
-            and getattr(token_to_kv_pool, "offload_c4_indexer", False)
-            else None
-        )
         if mirror is not None:
             mirror_key = (id(token_to_kv_pool), layer_id)
             host = (kv_cache, kv_scale_cache) if use_hip_fp4 else (kv_cache,)
@@ -266,6 +273,13 @@ class CompressorBackendMixin:
                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
             ),
         )
+        if staging is not None:
+            staging.back_up(
+                local_layer,
+                out_loc,
+                fp4=use_fp4_indexer,
+                preshuffle=aiter_can_use_preshuffle_paged_mqa(),
+            )
         if mirror is not None:
             mirror.publish(
                 mirror_key,

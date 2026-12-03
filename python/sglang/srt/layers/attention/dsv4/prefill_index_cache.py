@@ -8,10 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.ops.kvcache.dsv4_index_k_cache import (
-    copy_index_rows,
-    index_key_views,
-)
+from sglang.kernels.ops.kvcache.dsv4_index_k_cache import copy_packed_index_rows
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
@@ -76,7 +73,7 @@ class PrefillIndexBatch:
     """Compact scoring pages for this forward and their canonical host slots.
 
     Only the MQA kernel and index compressor use compact addresses. TopK
-    remapping, attention, PD transfers and CPU decode use canonical addresses.
+    remapping, attention, PD transfers and decode use canonical addresses.
     """
 
     def __init__(
@@ -205,31 +202,28 @@ class PrefillIndexBatch:
     ) -> None:
         buffers = self.active_layers[layer]
 
-        def views(buf):
-            return index_key_views(
-                buf[0].view(torch.uint8),
-                buf[1] if len(buf) == 2 else None,
+        def copy_new_keys():
+            copy_packed_index_rows(
+                buffers,
+                host,
+                self.out_loc,
+                self.host_out_loc,
                 self.page_size,
-                fp4,
-                preshuffle,
+                fp4=fp4,
+                preshuffle=preshuffle,
             )
 
         if self.has_new_keys:
-            src, dst = views(buffers), views(host)
             device = self.out_loc.device
             if device.type == "cpu":
-                copy_index_rows(
-                    src, dst, self.out_loc, self.host_out_loc, self.page_size
-                )
+                copy_new_keys()
             else:
                 module = torch.get_device_module(device)
                 stream = _backup_stream(device)
                 stream.wait_stream(module.current_stream(device))
                 with module.stream(stream):
                     _record_stream((*buffers, self.out_loc, self.host_out_loc))
-                    copy_index_rows(
-                        src, dst, self.out_loc, self.host_out_loc, self.page_size
-                    )
+                    copy_new_keys()
                     self.backups[layer] = stream.record_event()
 
         for i, (owner, final) in enumerate(zip(self.caches, self.finals)):

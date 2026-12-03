@@ -39,6 +39,7 @@ from sglang.srt.configs.model_config import (
     uses_minimax_m3_packed_nvfp4_kv,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.decode_index_cache import NUM_INDEX_STAGING_SLOTS
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.allocation_sizing import get_spec_decode_reach
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -1303,6 +1304,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     """
 
     # object.__new__ stubs (SWA floor tests) skip __init__
+    index_staging_bytes_per_page = 0
     _dspark_draft_on_bf16 = False
     _npu_low_ratio_bf16 = False
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
@@ -1351,17 +1353,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         else:
             # One FlashMLA-layout latent slot, in bytes.
             self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
-        # Static HBM per logical C4 index slot. Offload keeps its persistent
-        # keys and scales in pinned memory; prefill pages live with the request.
-        enable_hisparse = get_memory().enable_hisparse
-        if enable_hisparse and supports_dsv4_indexer_offload(cfg.hf_config, kvc.device):
-            self.indexer_bytes_per_token = 0
-        else:
-            # HIP prices FP4 directly. NVIDIA keeps the FP8 estimate.
-            self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
-                self.indexer_head_dim,
-                _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
-            )
         self.context_len = kvc.model_config.context_len
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
         stage = range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
@@ -1377,6 +1368,27 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.stage_owner_layers = collect_sources_by_ratio(
             cfg.compress_ratios, cfg.hf_config.kv_source_layer_ids, stage
         )
+        enable_hisparse = get_memory().enable_hisparse
+        if enable_hisparse and supports_dsv4_indexer_offload(cfg.hf_config, kvc.device):
+            self.indexer_bytes_per_token = 0  # per-layer history lives on the host
+            slots = min(NUM_INDEX_STAGING_SLOTS, self.num_layers(4))
+            if slots:
+                index_bytes = get_dsv4_indexer_bytes_per_token(
+                    self.indexer_head_dim,
+                    get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+                )
+                # Both the buffers and the page-list scratch use canonical C4
+                # capacity, independently of the HiSparse attention-KV shrink factor.
+                self.index_staging_bytes_per_page = (
+                    slots * (kvc.page_size // 4) * index_bytes
+                    + 2 * torch.int32.itemsize
+                )
+        else:
+            # HIP prices FP4 directly. NVIDIA keeps the FP8 estimate.
+            self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
+                self.indexer_head_dim,
+                _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+            )
         self.operator_swa_ratio = _operator_swa_full_tokens_ratio()
         self.swa_ratio = (
             self.operator_swa_ratio
@@ -1407,9 +1419,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if enable_hisparse:
             logger.info(
                 "HiSparse c4 host-to-device ratio = %s (attention KV), "
-                "c4_index_hbm_bytes_per_logical_slot=%d",
+                "c4_index_hbm_bytes_per_logical_slot=%d, c4_index_staging_bytes_per_page=%d",
                 self.c4_shrink_factor,
                 self.indexer_bytes_per_token,
+                self.index_staging_bytes_per_page,
             )
 
         # Ratio 1 keeps no compress state, so it has no ring.
@@ -1783,9 +1796,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         swa_ratio = (
             0 if self._unified or self.swa_cap_tokens is not None else self.swa_ratio
         )
-        return swa_ratio * self.bytes_per_swa_token + sum(
-            self._compressed_bytes_per_full_token(ratio) * len(layers)
-            for ratio, layers in self.stage_owner_layers.items()
+        return (
+            self.index_staging_bytes_per_page / self.page_size
+            + swa_ratio * self.bytes_per_swa_token
+            + sum(
+                self._compressed_bytes_per_full_token(ratio) * len(layers)
+                for ratio, layers in self.stage_owner_layers.items()
+            )
         )
 
     def _get_swa_fixed_bytes(self) -> float:
@@ -2015,6 +2032,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             + swa_ring_fixed_bytes
             + c4_state_fixed_bytes
         )
+        if self.index_staging_bytes_per_page:
+            # The index pool reserves one full (uncompressed) page of slots
+            # beyond its logical extent, i.e. four additional C4 pages.
+            fixed_bytes += 4 * self.index_staging_bytes_per_page + torch.int32.itemsize
         available_bytes_for_tokens = max(available_bytes - fixed_bytes, 0)
         full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
         full_token = full_token // page_size * page_size
