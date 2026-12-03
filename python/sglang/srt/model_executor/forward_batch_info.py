@@ -603,6 +603,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # a mixed batch also end at a prediction boundary.
     extend_is_final_cpu: Optional[List[bool]] = None
     hisparse_prefill_caches: Optional[List[PrefillIndexCache]] = None
+    # Snapshot of live (request slot, allocation generation) pairs for CSA decode.
+    c4_index_decode_owners: Optional[frozenset[tuple[int, int]]] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -1033,6 +1035,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
 
         pool = getattr(model_runner, "token_to_kv_pool", None)
+        c4_index_decode_owners = None
+        if (
+            getattr(pool, "offload_c4_indexer", False) is True
+            and batch.forward_mode.is_decode()
+            and beam is None
+            and (batch.spec_algorithm is None or batch.spec_algorithm.is_none())
+        ):
+            # Snapshot on CPU while the live ScheduleBatch owns these rows.
+            rows = batch.req_pool_indices_cpu
+            generations = getattr(batch.req_to_token_pool, "req_generation", None)
+            if rows is not None and generations is not None:
+                c4_index_decode_owners = frozenset(
+                    zip(rows.tolist(), generations[rows].tolist(), strict=True)
+                )
         hisparse_prefill_caches = None
         if (
             extend_is_final_cpu is not None
@@ -1119,6 +1135,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             contains_last_prefill_chunk=contains_last_prefill_chunk,
             extend_is_final_cpu=extend_is_final_cpu,
             hisparse_prefill_caches=hisparse_prefill_caches,
+            c4_index_decode_owners=c4_index_decode_owners,
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,

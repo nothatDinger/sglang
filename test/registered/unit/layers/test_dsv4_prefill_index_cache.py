@@ -444,12 +444,16 @@ def test_prefill_reusing_physical_page_is_visible_to_next_decode(device):
     pool = SimpleNamespace(sources_by_ratio={4: [3]}, wait_layer_transfer=Mock())
     table = torch.tensor([[f.physical[0][0]]], device=device, dtype=torch.int32)
     lengths = table.new_tensor([5])
+    owners = frozenset({(1, 7)})
+    staging.prepare_forward(owners)
     staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
     staging.acquire(0)  # Old request's page contains zeros.
     staging.release(pool, 0)
+    staging.finish_layer(0)
 
     module = torch.get_device_module(device)
     forward = module.current_stream(device)
+    staging.prepare_forward(None)  # An intervening eager prefill breaks the chain.
     producer = module.Stream()
     producer.wait_stream(forward)
     with module.stream(producer):
@@ -460,14 +464,86 @@ def test_prefill_reusing_physical_page_is_visible_to_next_decode(device):
         batch.take_for_scoring(f.layer)
         batch.finish_layer(f.layer)  # Joins the actual backup event on this stream.
     forward.wait_stream(producer)  # MQALayer's join of the indexer stream.
+    staging.prepare_forward(owners)
     staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
     actual = f.rows(staging.acquire(0), batch.host_out_loc[-1:])
     staging.release(pool, 0)
+    staging.finish_layer(0)
     expected = tuple(torch.zeros_like(b) for b in f.host)
     loc = torch.tensor([f.physical[0][0] * f.page])
     f.write(expected, loc, loc)
     for got, want in zip(actual, f.rows(expected, loc)):
         torch.testing.assert_close(got, want)
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3, 4, 5])
+def test_penultimate_prefetch_and_first_layer_misses(device, depth):
+    layers = [IndexFixture(device) for _ in range(depth)]
+    pool = SimpleNamespace(
+        sources_by_ratio={4: list(range(depth))}, wait_layer_transfer=Mock()
+    )
+    cache = DecodeIndexCache([f.mapped for f in layers], 64)
+    table = torch.tensor([[7, 2], [7, 3]], device=device, dtype=torch.int32)
+    lengths = table.new_tensor([259, 4])
+    owners = frozenset({(1, 7), (2, 9)})
+    for i, f in enumerate(layers):
+        f.mapped[0][7].fill_(10 + i)
+        f.mapped[0][2].fill_(20 + i)
+
+    def step(owners, *, append=False):
+        cache.prepare_forward(owners)
+        cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
+        observations = []
+        with patch.object(cache, "_copy_tail", wraps=cache._copy_tail) as copy_tail:
+            for i, f in enumerate(layers):
+                slot = cache.acquire(i)
+                observations.append(slot[0][[7, 2], 0].clone())
+                if i == 0 and append:
+                    loc = table.new_tensor([7 * 64])
+                    f.write(slot, loc, table.new_tensor([17]))
+                    cache.back_up(i, loc, fp4=False, preshuffle=False)
+                copy_tail.reset_mock()
+                cache.release(pool, i)
+                if depth > 2 and i == depth - 2:
+                    src, dst, _ = copy_tail.call_args.args
+                    assert src is cache.host_views[0] and dst is slot
+                elif depth > 2 and depth % 2 and i == depth - 1:
+                    src, dst, _ = copy_tail.call_args.args
+                    assert src is cache.slots[1] and dst is cache.slots[0]
+                else:
+                    copy_tail.assert_not_called()
+                cache.finish_layer(i)
+        missing = cache.missing_pages[: cache.missing_count.item()].tolist()
+        return sorted(missing), torch.stack(observations).cpu().tolist()
+
+    missing, seen = step(owners, append=True)
+    assert missing == [7]
+    assert [row[0] for row in seen] == [10 + i for i in range(depth)]
+    # Both requests share page 7. One first exposes page 2 at length 260.
+    lengths[0] = 260
+    missing, seen = step(owners)
+    assert missing == [2]
+    assert seen[0] == [17 * 3 + 1, 20]
+    assert seen[1:] == [[10 + i, 20 + i] for i in range(1, depth)]
+    lengths.add_(1)
+    assert step(owners)[0] == []
+
+    # Same slots and physical pages, but a new allocation generation owns row 1.
+    layers[0].mapped[0][7].fill_(91)
+    owners = frozenset({(1, 8), (2, 9)})
+    missing, seen = step(owners)
+    assert missing == [2, 7] and seen[0] == [91, 20]
+
+    if depth > 2:
+        # A partial forward that misses the penultimate release cannot publish a hit.
+        cache.prepare_forward(owners)
+        cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
+        for i in range(depth):
+            cache.acquire(i)
+            if i != depth - 2:
+                cache.release(pool, i)
+            cache.finish_layer(i)
+        assert step(owners)[0] == [2, 7]
 
 
 @pytest.mark.parametrize(
@@ -496,6 +572,8 @@ def test_decode_stages_only_live_pages_and_reuses_two_slots(
     for i, f in enumerate(layers):
         for buf in f.mapped:
             buf.view(torch.uint8).fill_(i + 1)
+    owners = frozenset({(1, 2), (2, 4), (3, 1)})
+    staging.prepare_forward(owners)
     staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
     assert pool.wait_layer_transfer.call_args_list == [call(2), call(5)]
 
@@ -508,6 +586,7 @@ def test_decode_stages_only_live_pages_and_reuses_two_slots(
         f.write(slot, loc[:1], loc[:1] + layer)
         staging.back_up(layer, loc, fp4=fp4, preshuffle=shuffle)
         staging.release(pool, layer)
+        staging.finish_layer(layer)
     assert pool.wait_layer_transfer.call_args_list == [call(i) for i in global_ids]
     torch.get_device_module(device).synchronize()
     assert sorted(staging.pages[: staging.count.item()].tolist()) == [2, 7]
@@ -523,12 +602,27 @@ def test_decode_stages_only_live_pages_and_reuses_two_slots(
         for actual, expected in zip(f.host, ref):
             torch.testing.assert_close(actual, expected)
 
+    # The odd stage has already copied both packed payload and scales into slot zero.
+    staging.prepare_forward(owners)
+    staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
+    for layer, f in enumerate(layers):
+        slot = staging.acquire(layer)
+        for got, want in zip(slot, f.mapped, strict=True):
+            torch.testing.assert_close(
+                got.view(torch.uint8)[[2, 7]], want.view(torch.uint8)[[2, 7]]
+            )
+        staging.release(pool, layer)
+        staging.finish_layer(layer)
+    assert staging.missing_count.item() == 0
+
     # A new batch reuses physical page 12 and sees its own live host contents.
     table[0, 0] = 12
     lengths.copy_(lengths.new_tensor([4, 0, 0]))
+    staging.prepare_forward(frozenset({(1, 3)}))
     staging.start_step(pool, table, lengths, lengths_in_full_tokens=True)
     for layer, f in enumerate(layers):
         slot = staging.acquire(layer)
         assert torch.all(slot[0][12].view(torch.uint8) == layer + 1)
         staging.release(pool, layer)
+        staging.finish_layer(layer)
     assert staging.count.item() == 1

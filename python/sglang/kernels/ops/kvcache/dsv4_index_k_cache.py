@@ -125,6 +125,10 @@ def _collect_index_pages(
     seen,
     pages,
     count,
+    warm_pages,
+    track_step,
+    missing_pages,
+    missing_count,
     columns,
     capacity,
     row_stride,
@@ -149,14 +153,37 @@ def _collect_index_pages(
         count + tl.full((BLOCK,), 0, tl.int32), 1, mask=take, sem="relaxed"
     )
     tl.store(pages + destinations, ids, mask=take)
+    if missing_pages is not None:
+        warm = tl.load(warm_pages + ids, mask=take, other=0)
+        missing = take & ((tl.load(track_step) == 0) | (warm == 0))
+        dest = tl.atomic_add(
+            missing_count + tl.full((BLOCK,), 0, tl.int32),
+            1,
+            mask=missing,
+            sem="relaxed",
+        )
+        tl.store(missing_pages + dest, ids, mask=missing)
 
 
 def collect_index_pages(
-    table, lengths, page_size, seen, pages, count, *, length_divisor=1
+    table,
+    lengths,
+    page_size,
+    seen,
+    pages,
+    count,
+    *,
+    length_divisor=1,
+    warm_pages=None,
+    track_step=None,
+    missing_pages=None,
+    missing_count=None,
 ):
-    """Collect visible physical pages using the supplied length units."""
+    """Collect the visible pages and, when requested, the first-layer misses."""
     seen.zero_()
     count.zero_()
+    if missing_count is not None:
+        missing_count.zero_()
     if table.numel():
         rows, columns = table.shape
         lengths = lengths.view(-1)
@@ -167,6 +194,10 @@ def collect_index_pages(
             seen,
             pages,
             count,
+            warm_pages,
+            track_step,
+            missing_pages,
+            missing_count,
             columns,
             pages.numel(),
             *table.stride(),
@@ -178,9 +209,20 @@ def collect_index_pages(
 
 
 @triton.jit
-def _load_index_pages(src, dst, pages, count, WORDS: tl.constexpr, BLOCK: tl.constexpr):
+def _load_index_pages(
+    src,
+    dst,
+    pages,
+    count,
+    enabled,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     offsets = tl.arange(0, BLOCK)
     num_pages = tl.load(count)
+    if enabled is not None:
+        # Tail prefetch is useful only for a scheduler-owned decode batch.
+        num_pages = tl.where(tl.load(enabled) != 0, num_pages, 0)
     for i in range(tl.program_id(0), num_pages, tl.num_programs(0)):
         page = tl.load(pages + i).to(tl.int64)
         pos = page * WORDS + offsets
@@ -188,12 +230,12 @@ def _load_index_pages(src, dst, pages, count, WORDS: tl.constexpr, BLOCK: tl.con
         tl.store(dst + pos, data, mask=offsets < WORDS)
 
 
-def load_index_pages(src, dst, pages, count):
-    """Gather complete packed rows from mapped host memory on the current stream."""
+def load_index_pages(src, dst, pages, count, *, enabled=None):
+    """Copy the selected packed pages at their original physical addresses."""
     src = src.view(torch.uint8).view(torch.int32)
     dst = dst.view(torch.uint8).view(torch.int32)
     words = src[0].numel()
     # Bound the number of copy CTAs sharing the device with the active indexer.
     _load_index_pages[(min(32, pages.numel()),)](
-        src, dst, pages, count, words, triton.next_power_of_2(words)
+        src, dst, pages, count, enabled, words, triton.next_power_of_2(words)
     )

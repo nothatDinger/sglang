@@ -1993,7 +1993,9 @@ class TestSWAPoolFloor(CustomTestCase):
                     offload = DSV4PoolConfigurator(runner)
                 with envs.SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD.override(True):
                     resident = DSV4PoolConfigurator(runner)
-                self.assertEqual(offload.index_staging_bytes_per_page, 2 * 64 * 132 + 8)
+                self.assertEqual(
+                    offload.index_staging_bytes_per_page, 2 * 64 * 132 + 13
+                )
                 self.assertEqual(offload.indexer_bytes_per_token, 0)
                 self.assertEqual(resident.indexer_bytes_per_token, 132)
                 self.assertEqual(
@@ -2001,7 +2003,7 @@ class TestSWAPoolFloor(CustomTestCase):
                 )
                 self.assertEqual(
                     resident.bytes_per_full_token - offload.bytes_per_full_token,
-                    (4 - 2) * 132 / 4 - 8 / 256,
+                    (4 - 2) * 132 / 4 - 13 / 256,
                 )
                 before = resident.calculate_pool_sizes(budget, 256)
                 after = offload.calculate_pool_sizes(budget, 256)

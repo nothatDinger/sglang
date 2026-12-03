@@ -922,6 +922,12 @@ class C4IndexerBackendMixin:
             ].compress_layer_id
             indexer_capturer.capture(compress_layer_id, raw_indices)
 
+        if indexer_metadata.decode_index is not None:
+            local_layer = token_to_kv_pool.layer_mapping[
+                c4_indexer.layer_id
+            ].compress_layer_id
+            indexer_metadata.decode_index.finish_layer(local_layer)
+
     def _get_decode_index_cache(self, mode: ForwardMode) -> Optional[DecodeIndexCache]:
         pool = self.token_to_kv_pool
         if (

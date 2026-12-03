@@ -755,12 +755,15 @@ class TestC4CPUIndexer(unittest.TestCase):
             ),
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True),
         ):
+            owners = frozenset({(1, 4), (2, 1)})
+            pool.decode_index.prepare_forward(owners)
             step()  # Warm the index store and verify eager execution.
             eager = outputs.cpu().sort(dim=-1).values.tolist()
             self.assertEqual(
                 eager, [[[5, 64], [-1, -1]], [[17, 64], [-1, -1]], [[23, 64], [-1, -1]]]
             )
             seq_lens.zero_()
+            pool.decode_index.prepare_forward(None)
             if device == "cpu":
                 run = step
             else:
@@ -777,12 +780,15 @@ class TestC4CPUIndexer(unittest.TestCase):
             # First replay grows beyond the dummy capture lengths. The next replay
             # swaps physical pages, appends different keys, and activates a padded row.
             seq_lens.copy_(torch.tensor([260, 1]))
+            pool.decode_index.prepare_forward(owners)
             run()
             self.assertEqual(outputs.cpu().sort(dim=-1).values.tolist(), eager)
             locations.copy_(torch.tensor([129, 192]))
             scales.fill_(3)
             table[0].copy_(torch.tensor([1, 2]))
             seq_lens.copy_(torch.tensor([264, 4]))
+            owners = frozenset({(1, 5), (2, 1)})
+            pool.decode_index.prepare_forward(owners)
             run()
             self.assertEqual(
                 outputs.cpu().sort(dim=-1).values.tolist(),
@@ -793,11 +799,13 @@ class TestC4CPUIndexer(unittest.TestCase):
             q[:, 1, 1] = 1
             weights[:, 0] = 0
             weights[:, 1] = 1
+            pool.decode_index.prepare_forward(owners)
             run()
             self.assertEqual(
                 outputs.cpu().sort(dim=-1).values.tolist(),
                 [[[13, 65], [-1, 0]], [[14, 65], [-1, 0]], [[15, 65], [-1, 0]]],
             )
+            self.assertEqual(pool.decode_index.missing_count.item(), 0)
 
 
 if __name__ == "__main__":

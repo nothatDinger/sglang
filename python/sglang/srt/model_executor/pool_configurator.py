@@ -1381,7 +1381,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 # capacity, independently of the HiSparse attention-KV shrink factor.
                 self.index_staging_bytes_per_page = (
                     slots * (kvc.page_size // 4) * index_bytes
-                    + 2 * torch.int32.itemsize
+                    + 3 * torch.int32.itemsize
+                    + torch.uint8.itemsize
                 )
         else:
             # HIP prices FP4 directly. NVIDIA keeps the FP8 estimate.
@@ -2035,7 +2036,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if self.index_staging_bytes_per_page:
             # The index pool reserves one full (uncompressed) page of slots
             # beyond its logical extent, i.e. four additional C4 pages.
-            fixed_bytes += 4 * self.index_staging_bytes_per_page + torch.int32.itemsize
+            # Two page counts and two transfer-validity flags are fixed.
+            fixed_bytes += (
+                4 * self.index_staging_bytes_per_page
+                + 2 * torch.int32.itemsize
+                + 2 * torch.uint8.itemsize
+            )
         available_bytes_for_tokens = max(available_bytes - fixed_bytes, 0)
         full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
         full_token = full_token // page_size * page_size

@@ -2206,13 +2206,25 @@ class ModelRunner:
                 and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
             )
 
-            if (
-                forward_batch.forward_mode.is_decode()
-                and self.hisparse_coordinator is not None
-            ):
-                forward_batch.hisparse_coordinator = self.hisparse_coordinator
-                self.hisparse_coordinator.wait_for_pending_backup()
-                self.hisparse_coordinator.num_real_reqs.fill_(forward_batch.batch_size)
+            if self.hisparse_coordinator is not None:
+                index_pool = getattr(self.token_to_kv_pool, "c4_indexer_kv_pool", None)
+                if index_pool is not None and index_pool.decode_index is not None:
+                    # A layerwise external restore may replace bytes independently
+                    # of request ownership. Read its pages after the transfer fence.
+                    owners = (
+                        forward_batch.c4_index_decode_owners
+                        if forward_batch.forward_mode.is_decode()
+                        and self.token_to_kv_pool.layer_transfer_counter is None
+                        else None
+                    )
+                    index_pool.decode_index.prepare_forward(owners)
+
+                if forward_batch.forward_mode.is_decode():
+                    forward_batch.hisparse_coordinator = self.hisparse_coordinator
+                    self.hisparse_coordinator.wait_for_pending_backup()
+                    self.hisparse_coordinator.num_real_reqs.fill_(
+                        forward_batch.batch_size
+                    )
 
             if self.uocr_greedy_graph is not None:
                 self.uocr_greedy_graph.before_forward(
