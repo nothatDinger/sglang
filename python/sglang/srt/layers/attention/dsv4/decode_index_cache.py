@@ -20,16 +20,21 @@ NUM_INDEX_STAGING_SLOTS = 2
 
 
 class DecodeIndexCache:
+    needs_eager_transfers = False
+
     def __init__(
         self,
         host_views: list[Buffers],
         page_size: int,
+        *,
+        load_pages=load_index_pages,
     ):
         # The registered host pages also have accelerator addresses. Keep their
         # physical page numbers in both slots so the native page table works.
         assert host_views
         self.host_views = host_views
         self.page_size = page_size
+        self._load_pages = load_pages
         self.slots = [
             tuple(
                 torch.zeros_like(buf.view(torch.uint8)).view(buf.dtype) for buf in layer
@@ -66,16 +71,34 @@ class DecodeIndexCache:
     def buffers(self, layer: int) -> Buffers:
         return self.slots[layer % len(self.slots)]
 
-    def _prefetch(self, pool: DeepSeekV4TokenToKVPool, layer: int) -> None:
-        pool.wait_layer_transfer(pool.sources_by_ratio[4][layer])
+    def _load_host(self, layer, destination, *, missing=False, enabled=None):
         pages, count = (
             (self.missing_pages, self.missing_count)
-            if layer == 0
+            if missing
             else (self.pages, self.count)
         )
-        for src, dst in zip(self.host_views[layer], self.buffers(layer), strict=True):
-            load_index_pages(src, dst, pages, count)
+        for src, dst in zip(self.host_views[layer], destination, strict=True):
+            self._load_pages(src, dst, pages, count, enabled=enabled)
+
+    def _prefetch(self, pool: DeepSeekV4TokenToKVPool, layer: int) -> None:
+        pool.wait_layer_transfer(pool.sources_by_ratio[4][layer])
+        self._load_host(layer, self.buffers(layer), missing=layer == 0)
         self.ready[layer % len(self.slots)].record(self.stream)
+
+    def _plan_pages(self, page_table, lengths, lengths_in_full_tokens):
+        collect_index_pages(
+            page_table,
+            lengths,
+            self.page_size,
+            self.seen,
+            self.pages,
+            self.count,
+            length_divisor=4 if lengths_in_full_tokens else 1,
+            warm_pages=self.warm_pages,
+            track_step=self.track_step,
+            missing_pages=self.missing_pages,
+            missing_count=self.missing_count,
+        )
 
     def start_step(
         self,
@@ -89,29 +112,20 @@ class DecodeIndexCache:
         # it is ready so packing and the initial loads overlap attention planning.
         self.stream.wait_stream(self.module.current_stream(self.device))
         with self.module.stream(self.stream):
-            collect_index_pages(
-                page_table,
-                lengths,
-                self.page_size,
-                self.seen,
-                self.pages,
-                self.count,
-                length_divisor=4 if lengths_in_full_tokens else 1,
-                warm_pages=self.warm_pages,
-                track_step=self.track_step,
-                missing_pages=self.missing_pages,
-                missing_count=self.missing_count,
-            )
+            self._plan_pages(page_table, lengths, lengths_in_full_tokens)
             for layer in range(len(self.slots)):
                 self._prefetch(pool, layer)
             # Only a newly completed tail may advertise pages to a later forward.
             self.warm_pages.zero_()
             self.tail_prefetched.zero_()
 
-    def acquire(self, layer: int) -> Buffers:
+    def _wait_ready(self, layer: int) -> None:
         self.module.current_stream(self.device).wait_event(
             self.ready[layer % len(self.slots)]
         )
+
+    def acquire(self, layer: int) -> Buffers:
+        self._wait_ready(layer)
         return self.buffers(layer)
 
     def back_up(
@@ -140,9 +154,7 @@ class DecodeIndexCache:
             elif layer == self.tail_layer and len(self.host_views) > len(self.slots):
                 # Layer zero's append and host backup precede this release.
                 # Its current pages have already passed the layer-transfer fence.
-                self._copy_tail(
-                    self.host_views[0], self.buffers(layer), self.track_step
-                )
+                self._load_host(0, self.buffers(layer), enabled=self.track_step)
                 self.tail_prefetched.copy_(self.track_step)
             if layer == len(self.host_views) - 1:
                 warm_slot = self.buffers(self.tail_layer)
@@ -154,16 +166,18 @@ class DecodeIndexCache:
                 )
                 if warm_slot is not self.slots[0]:
                     # An odd stage releases the fixed first scoring slot now.
-                    self._copy_tail(warm_slot, self.slots[0], prefetched)
+                    for src, dst in zip(warm_slot, self.slots[0], strict=True):
+                        load_index_pages(
+                            src, dst, self.pages, self.count, enabled=prefetched
+                        )
                 torch.mul(self.seen, prefetched, out=self.warm_pages)
                 self.track_step.zero_()
 
-    def _copy_tail(self, source: Buffers, dest: Buffers, enabled: torch.Tensor) -> None:
-        for src, dst in zip(source, dest, strict=True):
-            load_index_pages(src, dst, self.pages, self.count, enabled=enabled)
+    def _join_transfer_stream(self) -> None:
+        self.module.current_stream(self.device).wait_stream(self.stream)
 
     def finish_layer(self, layer: int) -> None:
         if layer == len(self.host_views) - 1:
             # Join after the final Top-K and KV swap. The forward (including a
             # captured graph) retires before the scheduler can recycle its pages.
-            self.module.current_stream(self.device).wait_stream(self.stream)
+            self._join_transfer_stream()

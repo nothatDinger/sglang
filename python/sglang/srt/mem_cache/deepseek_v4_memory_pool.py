@@ -666,7 +666,30 @@ class DeepSeekV4IndexerPool(KVCache):
                         if self.uses_aiter_fp4_layout
                         else [(buf,) for buf in self.index_k_with_scale_buffer]
                     )
-                    self.decode_index = DecodeIndexCache(layers, self.page_size)
+                    from sglang.srt.configs.model_config import (
+                        get_dsv4_index_h2d_backend,
+                    )
+
+                    backend = get_dsv4_index_h2d_backend(self.device)
+                    if backend == "dma":
+                        from sglang.srt.layers.attention.dsv4.decode_index_dma import (
+                            DMADecodeIndexCache,
+                        )
+
+                        self.decode_index = DMADecodeIndexCache(
+                            layers, self.page_size, self.host_buffers
+                        )
+                    elif backend == "hisparse":
+                        from sglang.kernels.ops.kvcache.hisparse import (
+                            copy_index_pages_hisparse,
+                        )
+
+                        self.decode_index = DecodeIndexCache(
+                            layers, self.page_size, load_pages=copy_index_pages_hisparse
+                        )
+                    else:
+                        self.decode_index = DecodeIndexCache(layers, self.page_size)
+                    logger.info("HiSparse C4 decode index H2D backend: %s", backend)
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError()

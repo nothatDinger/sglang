@@ -635,6 +635,22 @@ def copy_cache_planned_mla(
     )
 
 
+@functools.cache
+def _jit_index_page_copy_module() -> Module:
+    return load_jit(
+        "hisparse_index_page_copy",
+        cuda_files=["kvcacheio/hisparse.cuh"],
+        cuda_wrappers=[("copy_index_pages", "copy_index_pages")],
+    )
+
+
+def copy_index_pages_hisparse(src, dst, pages, count, *, enabled=None):
+    """Replay the HiSparse copy-only kernel with one packed index page per item."""
+    _jit_index_page_copy_module().copy_index_pages(
+        src.view(torch.uint8), dst.view(torch.uint8), pages, count, enabled
+    )
+
+
 def load_cache_to_device_buffer_dsv4_mla(
     top_k_tokens: torch.Tensor,
     device_buffer_tokens: torch.Tensor,

@@ -13,6 +13,7 @@ from triton.runtime.interpreter import InterpretedFunction
 from sglang.kernels.ops.attention.dsv4 import metadata_kernel
 from sglang.kernels.ops.kvcache import dsv4_index_k_cache as copy_kernel
 from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
+from sglang.srt.layers.attention.dsv4 import decode_index_cache
 from sglang.srt.layers.attention.dsv4.compressor_v2 import CompressorBackendMixin
 from sglang.srt.layers.attention.dsv4.cpu_indexer import cpu_index_topk
 from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
@@ -494,7 +495,14 @@ def test_penultimate_prefetch_and_first_layer_misses(device, depth):
         cache.prepare_forward(owners)
         cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
         observations = []
-        with patch.object(cache, "_copy_tail", wraps=cache._copy_tail) as copy_tail:
+        with (
+            patch.object(cache, "_load_host", wraps=cache._load_host) as load_host,
+            patch.object(
+                decode_index_cache,
+                "load_index_pages",
+                wraps=copy_kernel.load_index_pages,
+            ) as copy_device,
+        ):
             for i, f in enumerate(layers):
                 slot = cache.acquire(i)
                 observations.append(slot[0][[7, 2], 0].clone())
@@ -502,16 +510,18 @@ def test_penultimate_prefetch_and_first_layer_misses(device, depth):
                     loc = table.new_tensor([7 * 64])
                     f.write(slot, loc, table.new_tensor([17]))
                     cache.back_up(i, loc, fp4=False, preshuffle=False)
-                copy_tail.reset_mock()
+                load_host.reset_mock()
+                copy_device.reset_mock()
                 cache.release(pool, i)
                 if depth > 2 and i == depth - 2:
-                    src, dst, _ = copy_tail.call_args.args
-                    assert src is cache.host_views[0] and dst is slot
+                    source_layer, dst = load_host.call_args.args
+                    assert source_layer == 0 and dst is slot
+                    assert load_host.call_args.kwargs["enabled"] is cache.track_step
                 elif depth > 2 and depth % 2 and i == depth - 1:
-                    src, dst, _ = copy_tail.call_args.args
-                    assert src is cache.slots[1] and dst is cache.slots[0]
+                    src, dst, *_ = copy_device.call_args.args
+                    assert src is cache.slots[1][0] and dst is cache.slots[0][0]
                 else:
-                    copy_tail.assert_not_called()
+                    copy_device.assert_not_called()
                 cache.finish_layer(i)
         missing = cache.missing_pages[: cache.missing_count.item()].tolist()
         return sorted(missing), torch.stack(observations).cpu().tolist()

@@ -9,6 +9,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <stdint.h>
 #include <string>
@@ -961,12 +962,18 @@ void load_cache_to_device_buffer(
 // miss plan (no hit detection / LRU; the anchor's slot table stays valid). The
 // small fixed grid (num_blocks) keeps the SM footprint low while overlapping
 // compute on a side stream. SkipIO is the same probe as in the fused kernel.
-template <int BLOCK_SIZE, bool IsMLA, bool IsDsv4Layout, bool SkipIO>
+template <
+    int BLOCK_SIZE,
+    bool IsMLA,
+    bool IsDsv4Layout,
+    bool SkipIO,
+    typename SrcIndex = int64_t,
+    typename ReqCount = int32_t>
 __global__ __launch_bounds__(BLOCK_SIZE, 1) void copy_cache_planned_kernel(
-    const int64_t* __restrict__ miss_src_locs,
+    const SrcIndex* __restrict__ miss_src_locs,
     const int32_t* __restrict__ miss_dst_locs,
     const int32_t* __restrict__ miss_counts,
-    const int32_t* __restrict__ num_real_reqs,
+    const ReqCount* __restrict__ num_real_reqs,
     const void* __restrict__ host_cache_k,
     const void* __restrict__ host_cache_v,
     void* __restrict__ device_buffer_k,
@@ -977,7 +984,8 @@ __global__ __launch_bounds__(BLOCK_SIZE, 1) void copy_cache_planned_kernel(
   const int lane_id = threadIdx.x % WARP_SIZE;
   const int warp_global = blockIdx.x * NUM_WARPS + threadIdx.x / WARP_SIZE;
   const int total_warps = gridDim.x * NUM_WARPS;
-  const int real = num_real_reqs[0];
+  // A null count denotes one unconditional plan (the decode index page list).
+  const int real = std::is_same_v<ReqCount, uint8_t> && !num_real_reqs ? 1 : num_real_reqs[0];
 
   // Warp-sized windows amortize the miss_counts loads; warps then round-robin
   // the flattened (request, miss) space so a large sparse batch spreads over
@@ -994,7 +1002,7 @@ __global__ __launch_bounds__(BLOCK_SIZE, 1) void copy_cache_planned_kernel(
       int m0 = (warp_global - start) % total_warps;
       if (m0 < 0) m0 += total_warps;
       const int64_t r = base + j;
-      const int64_t* src_row = miss_src_locs + r * plan_stride;
+      const SrcIndex* src_row = miss_src_locs + r * plan_stride;
       const int32_t* dst_row = miss_dst_locs + r * plan_stride;
       for (int m = m0; m < cnt; m += total_warps) {
         // Timing probe: the plan is still walked; only the bytes stay put.
@@ -1049,6 +1057,45 @@ void copy_cache_planned(
       (IsMLA || device_buffer_v.ndim() == 0) ? (void*)nullptr : device_buffer_v.data_ptr(),
       plan_stride,
       item_size_bytes);
+}
+
+// The index uses one identity-mapped plan. Its packed key+scale page is a
+// contiguous byte item; the DSv4 attention-KV token layout is different.
+inline void copy_index_pages(
+    tvm::ffi::TensorView src,
+    tvm::ffi::TensorView dst,
+    tvm::ffi::TensorView pages,
+    tvm::ffi::TensorView count,
+    tvm::ffi::Optional<tvm::ffi::TensorView> enabled) {
+  using namespace host;
+  const auto capacity = src.size(0);
+  RuntimeCheck(
+      src.is_contiguous() && dst.is_contiguous() && dst.size(0) == capacity && pages.numel() == capacity,
+      "HiSparse index copies require matching physical page capacities");
+  TensorMatcher({capacity}).with_dtype<int32_t>().verify(pages);
+  TensorMatcher({1}).with_dtype<int32_t>().verify(count);
+  if (enabled.has_value()) {
+    TensorMatcher({1}).with_dtype<uint8_t>().verify(enabled.value());
+  }
+  const auto* ids = static_cast<const int32_t*>(pages.data_ptr());
+  const auto* gate = enabled.has_value() ? static_cast<const uint8_t*>(enabled.value().data_ptr()) : nullptr;
+  const auto page_bytes = src.stride(0) * dtype_bytes(src.dtype());
+  RuntimeCheck(
+      page_bytes % 8 == 0 && page_bytes == dst.stride(0) * dtype_bytes(dst.dtype()),
+      "HiSparse index copies require matching, 8-byte-aligned packed pages");
+  const auto num_blocks = std::min<int64_t>(pages.numel(), runtime::get_sm_count(dst.device().device_id));
+  LaunchKernel(num_blocks, 256, dst.device())(
+      copy_cache_planned_kernel<256, true, false, false, int32_t, uint8_t>,
+      ids,
+      ids,
+      static_cast<const int32_t*>(count.data_ptr()),
+      gate,
+      runtime::get_device_accessible_ptr(src),
+      nullptr,
+      dst.data_ptr(),
+      nullptr,
+      pages.numel(),
+      page_bytes);
 }
 
 }  // namespace sglang

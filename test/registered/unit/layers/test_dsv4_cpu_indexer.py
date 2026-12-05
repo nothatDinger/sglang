@@ -1,5 +1,6 @@
 import unittest
 from contextlib import nullcontext
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -7,12 +8,17 @@ import torch
 from triton.runtime.interpreter import InterpretedFunction
 
 from sglang.kernels.ops.kvcache import dsv4_index_k_cache as copy_kernel
+from sglang.kernels.ops.kvcache import hisparse
 from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
 from sglang.srt.arg_groups.deepseek_v4_hook import apply_deepseek_v4_defaults
 from sglang.srt.arg_groups.model_override_base import resolved_view
-from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
+from sglang.srt.configs.model_config import (
+    get_dsv4_index_h2d_backend,
+    supports_dsv4_indexer_offload,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+from sglang.srt.layers.attention.dsv4 import decode_index_dma
 from sglang.srt.layers.attention.dsv4 import indexer as c4
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     CPUDecodeIndexer,
@@ -103,6 +109,22 @@ class TestC4CPUIndexer(unittest.TestCase):
                 envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(False),
                 envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.override(pause_graph),
             ):
+                if device == "cuda" and torch.version.hip is None:
+                    with envs.SGLANG_DSV4_C4_INDEX_H2D_BACKEND.override("dma"):
+                        dma_cfg = deepcopy(cfg)
+                        apply_deepseek_v4_defaults(dma_cfg, arch)
+                        dma_backend = resolved_view(
+                            dma_cfg
+                        ).cuda_graph_config.decode.backend
+                        self.assertEqual(
+                            dma_backend,
+                            Backend.BREAKABLE
+                            if hisparse
+                            and hidden_size == 4096
+                            and not disable_offload
+                            and requested == Backend.FULL
+                            else requested,
+                        )
                 apply_deepseek_v4_defaults(cfg, arch)
                 resolved = resolved_view(cfg).cuda_graph_config
                 self.assertEqual(resolved.decode.backend, expected)
@@ -595,6 +617,15 @@ class TestC4CPUIndexer(unittest.TestCase):
             host = torch.zeros(shape, dtype=dtype)
             return host, host
 
+        def copy_hisparse(src, dst, pages, count, enabled):
+            if enabled is None or enabled.item():
+                ids = pages[: count.item()].long()
+                dst[ids] = src[ids]
+
+        def copy_dma(src, dst, ranges):
+            for start, end in ranges.tolist():
+                dst[start:end].copy_(src[start:end])
+
         with (
             patch(
                 "sglang.srt.mem_cache.pool_host.common.alloc_mapped_host_buffer",
@@ -615,15 +646,138 @@ class TestC4CPUIndexer(unittest.TestCase):
                 "_copy_index_rows",
                 InterpretedFunction(copy_kernel._copy_index_rows.fn),
             ),
+            patch.object(
+                hisparse,
+                "_jit_index_page_copy_module",
+                return_value=Mock(copy_index_pages=Mock(side_effect=copy_hisparse)),
+            ) as jit_hisparse,
+            patch.object(
+                decode_index_dma,
+                "_dma_module",
+                return_value=Mock(copy_index_page_ranges=Mock(side_effect=copy_dma)),
+            ) as jit_dma,
+            patch.object(
+                torch.cpu.Stream, "synchronize", lambda self: None, create=True
+            ),
         ):
-            self._check_double_buffered_topk("cpu")
+            for backend in ("triton", "hisparse", "dma"):
+                if backend == "dma" and torch.version.hip is not None:
+                    continue
+                with (
+                    self.subTest(backend=backend),
+                    envs.SGLANG_DSV4_C4_INDEX_H2D_BACKEND.override(backend),
+                ):
+                    self._check_double_buffered_topk("cpu")
+            self.assertTrue(jit_hisparse.return_value.copy_index_pages.called)
+            if torch.version.hip is None:
+                self.assertTrue(jit_dma.return_value.copy_index_page_ranges.called)
+
+    def test_dma_replans_page_addresses_on_breakable_replay(self):
+        # The capture-time list is empty. All replay inputs keep their addresses.
+        host = torch.arange(8 * 32, dtype=torch.uint8).reshape(8, 32)
+        table = torch.zeros((2, 3), dtype=torch.int32)
+        lengths = torch.zeros(2, dtype=torch.int32)
+        copies = []
+
+        def copy_ranges(src, dst, ranges):
+            copies.append(ranges.tolist())
+            for first, end in copies[-1]:
+                dst[first:end].copy_(src[first:end])
+
+        pool = SimpleNamespace(
+            sources_by_ratio={4: [0]}, wait_layer_transfer=lambda _: None
+        )
+        with (
+            patch.object(
+                copy_kernel,
+                "_collect_index_pages",
+                InterpretedFunction(copy_kernel._collect_index_pages.fn),
+            ),
+            patch.object(
+                decode_index_dma,
+                "_dma_module",
+                return_value=SimpleNamespace(copy_index_page_ranges=copy_ranges),
+            ),
+            patch.object(
+                torch.cpu.Stream, "synchronize", lambda self: None, create=True
+            ),
+            patch.object(bcg, "get_device_module", return_value=torch.cpu),
+        ):
+            cache = decode_index_dma.DMADecodeIndexCache([(host,)], 64, [host])
+            graph = bcg.BreakableCUDAGraph()
+            recorder = Mock(
+                retain_for_replay=bcg._weak_ref_if_tensor,
+                register_eager_call=graph._break_fns.append,
+                end_current_segment=lambda: graph._segments.append(Mock()),
+            )
+            with bcg.use_breakable_capture_recorder(recorder):
+                cache.start_step(pool, table, lengths)
+                cache.acquire(0)
+                cache.release(pool, 0)
+                cache.finish_layer(0)
+            recorder.end_current_segment()
+            self.assertEqual(copies, [])
+
+            table.copy_(table.new_tensor([[7, 3, 2], [7, -1, 1]]))
+            lengths.copy_(lengths.new_tensor([130, 65]))
+
+            def replay(generation):
+                cache.prepare_forward(frozenset({(1, generation)}))
+                graph.replay()
+
+            replay(1)
+            self.assertEqual(copies, [[[2, 4], [7, 8]]])
+            replay(1)  # All pages are still warm in a one-layer stage.
+            self.assertEqual(len(copies), 1)
+            table[0, 1] = 5
+            replay(1)
+            self.assertEqual(copies[-1], [[5, 6]])
+            host[7].fill_(99)
+            replay(2)  # Recycled request, same physical page IDs.
+            self.assertEqual(copies[-1], [[2, 3], [5, 6], [7, 8]])
+            self.assertTrue(cache.slots[0][0][7].eq(99).all())
+            self.assertTrue(cache.slots[0][0][1].eq(0).all())
+
+    def test_dma_ranges_and_backend_validation(self):
+        for mask, expected in (
+            ([], []),
+            ([0, 0], []),
+            ([1, 1, 1], [[0, 3]]),
+            ([1, 0, 1, 1, 0, 1], [[0, 1], [2, 4], [5, 6]]),
+        ):
+            ranges = decode_index_dma._page_ranges(
+                torch.tensor(mask, dtype=torch.bool).numpy()
+            )
+            self.assertEqual(ranges.tolist(), expected)
+            self.assertEqual(ranges.shape, (len(expected), 2))
+        with (
+            envs.SGLANG_DSV4_C4_INDEX_H2D_BACKEND.override("unknown"),
+            self.assertRaisesRegex(ValueError, "choose triton"),
+        ):
+            get_dsv4_index_h2d_backend("cuda")
+        with (
+            envs.SGLANG_DSV4_C4_INDEX_H2D_BACKEND.override("hisparse"),
+            self.assertRaises(ValueError),
+        ):
+            get_dsv4_index_h2d_backend("xpu")
 
     @unittest.skipUnless(
         torch.cuda.is_available() or torch.xpu.is_available(),
         "requires accelerator graphs and a mapped host allocation",
     )
     def test_decode_graph_replays_double_buffered_topk(self):
-        self._check_double_buffered_topk("cuda" if torch.cuda.is_available() else "xpu")
+        device = "cuda" if torch.cuda.is_available() else "xpu"
+        backends = ["triton"]
+        if device == "cuda":
+            backends.append("hisparse")
+            if torch.version.hip is None:
+                backends.append("dma")
+        for backend in backends:
+            with (
+                self.subTest(backend=backend),
+                envs.SGLANG_DSV4_C4_INDEX_H2D_BACKEND.override(backend),
+            ):
+                self._check_double_buffered_topk(device)
 
     def _check_double_buffered_topk(self, device):
         device_module = torch.get_device_module(device)
@@ -766,6 +920,16 @@ class TestC4CPUIndexer(unittest.TestCase):
             pool.decode_index.prepare_forward(None)
             if device == "cpu":
                 run = step
+            elif pool.decode_index.needs_eager_transfers:
+                device_module.synchronize()
+                graph = bcg.BreakableCUDAGraph()
+                with bcg.BreakableCUDAGraphCapture(
+                    graph,
+                    pool=device_module.graph_pool_handle(),
+                    stream=device_module.Stream(),
+                ):
+                    step()
+                run = graph.replay
             else:
                 device_module.synchronize()
                 graph = (

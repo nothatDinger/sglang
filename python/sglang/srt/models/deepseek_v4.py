@@ -2752,6 +2752,19 @@ class MQALayer(MqaAttentionBase):
             and not self.is_dsv41
         )
 
+        if (
+            _is_cuda
+            and enable_multi_stream
+            and self.compress_ratio == 4
+            and is_in_breakable_cuda_graph()
+        ):
+            # A host-issued DMA break closes the current capture segment. Keep
+            # those boundaries on the capture stream, including the compressor
+            # that first acquires the index slot. DMA itself uses its side stream.
+            staging = attn_backend._get_decode_index_cache(forward_batch.forward_mode)
+            if staging is not None and staging.needs_eager_transfers:
+                enable_multi_stream = False
+
         low_ratio_multi_stream = (
             ((_is_cuda and get_platform().is_blackwell) or _is_gfx95_supported)
             and self.compress_ratio in (1, 2)

@@ -493,6 +493,21 @@ def supports_dsv4_indexer_offload(config, device: str) -> bool:
     )
 
 
+def get_dsv4_index_h2d_backend(device: str) -> str:
+    backend = envs.SGLANG_DSV4_C4_INDEX_H2D_BACKEND.get()
+    if backend not in ("triton", "hisparse", "dma"):
+        raise ValueError(
+            f"Invalid SGLANG_DSV4_C4_INDEX_H2D_BACKEND={backend!r}; "
+            "choose triton, hisparse, or dma"
+        )
+    cuda_device = str(device).partition(":")[0] == "cuda"
+    if backend == "hisparse" and not cuda_device:
+        raise ValueError("The hisparse C4 index H2D backend requires CUDA or ROCm")
+    if backend == "dma" and (not cuda_device or torch.version.hip is not None):
+        raise ValueError("The dma C4 index H2D backend requires NVIDIA CUDA")
+    return backend
+
+
 def use_glm_index_offload(config, args) -> bool:
     """One decision for GPU budgeting, host allocation, and graph resolution."""
     arch = _hf_arch(config)

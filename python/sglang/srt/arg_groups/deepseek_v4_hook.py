@@ -21,7 +21,10 @@ from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     run_post_process_pass,
 )
-from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
+from sglang.srt.configs.model_config import (
+    get_dsv4_index_h2d_backend,
+    supports_dsv4_indexer_offload,
+)
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
@@ -145,6 +148,15 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         graph = with_phase(
             cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
         )
+        # Sparse DMA submits host addresses selected from each live page table.
+        if (
+            get_dsv4_index_h2d_backend(cfg.device) == "dma"
+            and graph.decode.backend == Backend.FULL
+        ):
+            graph = with_phase(graph, Phase.DECODE, backend=Backend.BREAKABLE)
+            logger.info(
+                "C4 index DMA selected breakable decode graphs for live page ranges."
+            )
         if graph != cfg.cuda_graph_config:
             declare_resolution(
                 server_args,
