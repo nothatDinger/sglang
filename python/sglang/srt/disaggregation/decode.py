@@ -148,6 +148,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     StateSlots,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.requests import RequestTokenMapping
 from sglang.srt.mem_cache.kv_cache_builder import decode_retraction_max_tokens
 from sglang.srt.mem_cache.memory_pool import (
     HybridReqToTokenPool,
@@ -221,7 +222,7 @@ def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     req.host_hit_length = 0
 
 
-class DecodeReqToTokenPool:
+class DecodeReqToTokenPool(RequestTokenMapping):
     """
     The difference of DecodeReqToTokenPool and ReqToTokenPool is that
     DecodeReqToTokenPool subscribes memory for pre-allocated requests.
@@ -278,9 +279,6 @@ class DecodeReqToTokenPool:
         """See ReqToTokenPool.row_width."""
         return self.req_to_token.shape[1]
 
-    def write(self, indices, values):
-        self.req_to_token[indices] = values
-
     def available_size(self):
         return len(self.free_slots)
 
@@ -327,6 +325,7 @@ class DecodeReqToTokenPool:
         req.kv.req_pool_idx = None
 
     def clear(self):
+        self.invalidate_page_mapping()
         self.free_slots = list(range(1, self._alloc_size))
         # req_generation must stay monotonic; see ReqToTokenPool.clear().
 

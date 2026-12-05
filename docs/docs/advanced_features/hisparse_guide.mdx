@@ -58,7 +58,7 @@ To measure that capacity gain, run both servers with the same `--enable-hisparse
 
 On the first decode step, a transfer stream loads the active requests’ visible index pages for the first two local CSA layers into separate device buffers. Each attention TP rank scores against its original page table. The compressor appends new keys to the scoring buffer and copies the new rows and scales back to their host slots.
 
-As soon as a layer’s last score kernel has read its buffer, the transfer stream can refill it for the CSA layer two positions ahead. That transfer can overlap Top-K, HiSparse attention-KV swap-in, and model computation. Decode graphs use fixed buffer addresses and rebuild the visible page list on each replay. Use `--disable-decode-cuda-graph` for eager decode.
+As soon as a layer’s last score kernel has read its buffer, the transfer stream can refill it for the CSA layer two positions ahead. That transfer can overlap Top-K, HiSparse attention-KV swap-in, and model computation. Decode graphs use fixed device buffer addresses. Use `--disable-decode-cuda-graph` for eager decode.
 
 On an ordinary decode step, the penultimate local CSA layer releases its buffer for the next token’s first-layer index. For a continuing batch, the next step loads newly visible pages from host memory and reuses the prefetched pages. With an odd local CSA layer count greater than one, the final layer releases the first scoring buffer and a device-to-device copy moves the prefetched pages there. Stages with one or two CSA layers keep their first layer in place. A change in request ownership, an intervening prefill, or a layerwise external cache restore triggers a fresh host load.
 
@@ -68,9 +68,11 @@ Set `SGLANG_DSV4_C4_INDEX_H2D_BACKEND` before launching the server to select how
 | --- | --- | --- |
 | `triton` (default) | CUDA, ROCm, XPU | Copies the selected pages with the Triton index kernel. |
 | `hisparse` | CUDA, ROCm | Reuses HiSparse's planned-copy kernel. Each item is one packed index page, including scales. |
-| `dma` | NVIDIA CUDA | Coalesces adjacent visible pages and issues `cudaMemcpyAsync` from pinned host memory on the transfer stream. The CPU reads the page plan once per decode step. |
+| `dma` | NVIDIA CUDA | Coalesces adjacent visible pages and issues `cudaMemcpyAsync` from pinned host memory on the transfer stream. Consecutive single-token decode steps reuse the page ranges while request ownership and the visible pages stay stable. |
 
-For example, run `export SGLANG_DSV4_C4_INDEX_H2D_BACKEND=dma` before your usual HiSparse launch command. DMA uses breakable decode graphs to submit the current batch's addresses on every replay. In these graphs, CSA preparation runs on the capture stream and DMA runs on the transfer stream. Eager decode also supports DMA. For a throughput comparison, use the same decode graph backend, concurrent request limit, batch, and sequence lengths for each transport.
+For example, run `export SGLANG_DSV4_C4_INDEX_H2D_BACKEND=dma` before your usual HiSparse launch command. DMA uses breakable decode graphs to submit the current batch's transfers on every replay. CSA preparation runs on the capture stream and DMA runs on the transfer stream. Eager decode also supports DMA.
+
+For stable single-token decode, DMA reuses the CPU ranges and the device page list without reading back the masks or synchronizing the transfer stream for planning. The first newly visible C4 page, a change in request ownership, or a rewrite of the request table triggers a fresh plan. Each CSA layer still transfers its own index keys and scales. For a throughput comparison, use the same decode graph backend, concurrent request limit, batch, and sequence lengths for each transport.
 
 During eager FP8 prefill on NVIDIA GPUs with attention TP and `attn_cp_size=1`, each GPU scores a share of the query tokens in eligible chunks of at least 512 rows. Each GPU reads its local device copy of the keys. The ranks exchange the selected logical positions and map them through their own attention page tables. For example, a 4096-token chunk from one prompt gives each of eight attention TP ranks 512 queries to score. To compare input throughput with replicated scoring, set `SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD=0` and use the same `--chunked-prefill-size` for both runs.
 

@@ -8,7 +8,7 @@ import torch
 from triton.runtime.interpreter import InterpretedFunction
 
 from sglang.kernels.ops.kvcache import dsv4_index_k_cache as copy_kernel
-from sglang.kernels.ops.kvcache import hisparse
+from sglang.kernels.ops.kvcache import hisparse as hisparse_kernel
 from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
 from sglang.srt.arg_groups.deepseek_v4_hook import apply_deepseek_v4_defaults
 from sglang.srt.arg_groups.model_override_base import resolved_view
@@ -647,7 +647,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 InterpretedFunction(copy_kernel._copy_index_rows.fn),
             ),
             patch.object(
-                hisparse,
+                hisparse_kernel,
                 "_jit_index_page_copy_module",
                 return_value=Mock(copy_index_pages=Mock(side_effect=copy_hisparse)),
             ) as jit_hisparse,
@@ -678,6 +678,8 @@ class TestC4CPUIndexer(unittest.TestCase):
         table = torch.zeros((2, 3), dtype=torch.int32)
         lengths = torch.zeros(2, dtype=torch.int32)
         copies = []
+        rows = torch.tensor([1, 2])
+        sync = Mock()
 
         def copy_ranges(src, dst, ranges):
             copies.append(ranges.tolist())
@@ -698,9 +700,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 "_dma_module",
                 return_value=SimpleNamespace(copy_index_page_ranges=copy_ranges),
             ),
-            patch.object(
-                torch.cpu.Stream, "synchronize", lambda self: None, create=True
-            ),
+            patch.object(torch.cpu.Stream, "synchronize", sync, create=True),
             patch.object(bcg, "get_device_module", return_value=torch.cpu),
         ):
             cache = decode_index_dma.DMADecodeIndexCache([(host,)], 64, [host])
@@ -711,7 +711,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 end_current_segment=lambda: graph._segments.append(Mock()),
             )
             with bcg.use_breakable_capture_recorder(recorder):
-                cache.start_step(pool, table, lengths)
+                cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
                 cache.acquire(0)
                 cache.release(pool, 0)
                 cache.finish_layer(0)
@@ -719,23 +719,78 @@ class TestC4CPUIndexer(unittest.TestCase):
             self.assertEqual(copies, [])
 
             table.copy_(table.new_tensor([[7, 3, 2], [7, -1, 1]]))
-            lengths.copy_(lengths.new_tensor([130, 65]))
+            lengths.copy_(lengths.new_tensor([514, 256]))
 
-            def replay(generation):
-                cache.prepare_forward(frozenset({(1, generation)}))
+            def replay(generation=1, revision=0):
+                cache.prepare_forward(
+                    frozenset({(1, generation), (2, 1)}),
+                    rows=rows,
+                    full_lengths=lengths,
+                    mapping_revision=revision,
+                )
                 graph.replay()
 
-            replay(1)
-            self.assertEqual(copies, [[[2, 4], [7, 8]]])
-            replay(1)  # All pages are still warm in a one-layer stage.
-            self.assertEqual(len(copies), 1)
-            table[0, 1] = 5
-            replay(1)
-            self.assertEqual(copies[-1], [[5, 6]])
+            replay()
+            self.assertEqual(copies, [[[3, 4], [7, 8]]])
+            first_ranges = cache.ranges
+            lengths.add_(1)  # 515 full tokens still expose just 128 C4 rows.
+            replay()
+            self.assertIs(cache.ranges, first_ranges)
+            self.assertEqual((sync.call_count, len(copies)), (1, 1))
+
+            # Reordering the batch preserves each owner's visible page count.
+            rows.copy_(rows.flip(0))
+            table.copy_(table.flip(0))
+            lengths.copy_(lengths.flip(0))
+            replay()
+            self.assertEqual((sync.call_count, len(copies)), (1, 1))
+
+            lengths.add_(1)  # At 516 tokens the first row on the new page exists.
+            replay()
+            self.assertEqual(sync.call_count, 2)
+            self.assertEqual(copies[-1], [[2, 3]])  # Only the newly visible page.
+            replay()
+            self.assertEqual((sync.call_count, len(copies)), (2, 2))
+
+            # Rewriting an existing prefix can change both page IDs and bytes.
+            table[1, 1] = 5
             host[7].fill_(99)
-            replay(2)  # Recycled request, same physical page IDs.
+            replay(revision=1)
+            self.assertEqual(sync.call_count, 3)
             self.assertEqual(copies[-1], [[2, 3], [5, 6], [7, 8]])
             self.assertTrue(cache.slots[0][0][7].eq(99).all())
+
+            # A recycled row at the same lengths must reload its first layer.
+            host[7].fill_(11)
+            replay(generation=2, revision=1)
+            self.assertEqual(sync.call_count, 4)
+            self.assertEqual(copies[-1], [[2, 3], [5, 6], [7, 8]])
+            self.assertTrue(cache.slots[0][0][7].eq(11).all())
+
+            cache.prepare_forward(None)  # An intervening prefill skips the indexer.
+            replay(generation=2, revision=1)
+            self.assertEqual(sync.call_count, 5)
+            self.assertEqual(copies[-1], [[2, 3], [5, 6], [7, 8]])
+
+            # Abandon a started step before release. Its cleared warm mask
+            # must not be mistaken for a completed first-layer prefetch.
+            cache.prepare_forward(
+                frozenset({(1, 2), (2, 1)}),
+                rows=rows,
+                full_lengths=lengths,
+                mapping_revision=1,
+            )
+            cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
+            host[7].fill_(33)
+            replay(generation=2, revision=1)
+            self.assertEqual(sync.call_count, 6)
+            self.assertTrue(cache.slots[0][0][7].eq(33).all())
+
+            # With no scheduler snapshot, live GPU metadata remains authoritative.
+            table[1, 1] = 6
+            graph.replay()
+            self.assertEqual(sync.call_count, 7)
+            self.assertEqual(copies[-1], [[2, 3], [6, 8]])
             self.assertTrue(cache.slots[0][0][1].eq(0).all())
 
     def test_dma_ranges_and_backend_validation(self):
@@ -872,6 +927,17 @@ class TestC4CPUIndexer(unittest.TestCase):
 
         backend._forward_prepare_normal = prepare
 
+        def prepare_step(owners):
+            if pool.decode_index.needs_eager_transfers:
+                pool.decode_index.prepare_forward(
+                    owners,
+                    rows=torch.tensor([1, 2]),
+                    full_lengths=seq_lens.cpu(),
+                    mapping_revision=0,
+                )
+            else:
+                pool.decode_index.prepare_forward(owners)
+
         def step():
             page_table = table.clone()
             staging = backend._get_decode_index_cache(batch.forward_mode)
@@ -910,14 +976,14 @@ class TestC4CPUIndexer(unittest.TestCase):
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True),
         ):
             owners = frozenset({(1, 4), (2, 1)})
-            pool.decode_index.prepare_forward(owners)
+            prepare_step(owners)
             step()  # Warm the index store and verify eager execution.
             eager = outputs.cpu().sort(dim=-1).values.tolist()
             self.assertEqual(
                 eager, [[[5, 64], [-1, -1]], [[17, 64], [-1, -1]], [[23, 64], [-1, -1]]]
             )
             seq_lens.zero_()
-            pool.decode_index.prepare_forward(None)
+            prepare_step(None)
             if device == "cpu":
                 run = step
             elif pool.decode_index.needs_eager_transfers:
@@ -944,7 +1010,7 @@ class TestC4CPUIndexer(unittest.TestCase):
             # First replay grows beyond the dummy capture lengths. The next replay
             # swaps physical pages, appends different keys, and activates a padded row.
             seq_lens.copy_(torch.tensor([260, 1]))
-            pool.decode_index.prepare_forward(owners)
+            prepare_step(owners)
             run()
             self.assertEqual(outputs.cpu().sort(dim=-1).values.tolist(), eager)
             locations.copy_(torch.tensor([129, 192]))
@@ -952,7 +1018,7 @@ class TestC4CPUIndexer(unittest.TestCase):
             table[0].copy_(torch.tensor([1, 2]))
             seq_lens.copy_(torch.tensor([264, 4]))
             owners = frozenset({(1, 5), (2, 1)})
-            pool.decode_index.prepare_forward(owners)
+            prepare_step(owners)
             run()
             self.assertEqual(
                 outputs.cpu().sort(dim=-1).values.tolist(),
@@ -963,7 +1029,7 @@ class TestC4CPUIndexer(unittest.TestCase):
             q[:, 1, 1] = 1
             weights[:, 0] = 0
             weights[:, 1] = 1
-            pool.decode_index.prepare_forward(owners)
+            prepare_step(owners)
             run()
             self.assertEqual(
                 outputs.cpu().sort(dim=-1).values.tolist(),

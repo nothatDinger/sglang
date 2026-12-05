@@ -101,7 +101,33 @@ class RowUnits(msgspec.Struct, frozen=True, kw_only=True):
     free: Callable[[torch.Tensor], None]
 
 
-class RequestTable:
+class RequestTokenMapping:
+    """Track changes that can rebind physical pages of a live request."""
+
+    req_to_token: torch.Tensor
+    _page_mapping_revision = 0
+
+    @property
+    def page_mapping_revision(self) -> Optional[int]:
+        # A custom writer may change bindings without going through write().
+        if type(self).write is RequestTokenMapping.write:
+            return self._page_mapping_revision
+        return None
+
+    def invalidate_page_mapping(self) -> None:
+        self._page_mapping_revision += 1
+
+    def write(self, indices, values) -> None:
+        self.req_to_token[indices] = values
+        self.invalidate_page_mapping()
+
+    def append_decode_locations(self, indices, values) -> None:
+        # The decode allocator only writes the next token. Visible prefix page
+        # addresses stay valid; a newly visible page is tracked by its length.
+        self.req_to_token[indices] = values
+
+
+class RequestTable(RequestTokenMapping):
     """The rows requests hold, and in each row the ids of the plan's sub-pools."""
 
     def __init__(
@@ -282,13 +308,11 @@ class RequestTable:
     def add_clear_hook(self, hook: Callable[[], None]) -> None:
         self._clear_hooks.append(hook)
 
-    def write(self, indices, values) -> None:
-        self.req_to_token[indices] = values
-
     def clear(self) -> None:
         """Every row goes back, a session's parked row too (the cache reset
         forgets the session's record)."""
         logger.info("Reset the request table")
+        self.invalidate_page_mapping()
         self._reset_rows()
         # The generation stays monotonic across a reset.
         if self.holds_state_slots:

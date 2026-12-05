@@ -33,7 +33,6 @@ class DMADecodeIndexCache(DecodeIndexCache):
     # A full graph would freeze memcpy addresses from the dummy capture batch.
     # Reissue the fork, waits and join on the live streams at each replay.
     start_step = eager_on_graph(DecodeIndexCache.start_step)
-    release = eager_on_graph(DecodeIndexCache.release)
     _wait_ready = eager_on_graph(DecodeIndexCache._wait_ready)
     _join_transfer_stream = eager_on_graph(DecodeIndexCache._join_transfer_stream)
 
@@ -48,14 +47,78 @@ class DMADecodeIndexCache(DecodeIndexCache):
         self.host_warm = torch.empty_like(self.warm_pages, **host)
         self.host_track = torch.empty_like(self.track_step, **host)
         self.copy_ranges = _dma_module().copy_index_page_ranges
+        self._mapping_revision = None
+        # Consume scheduler metadata once, on the actual eager call or replay.
+        self._next_page_counts = None
+        self._step_layout = None
+        self._tail_layout = None
+        self._warm_layout = None
+
+    def prepare_forward(
+        self, owners, *, rows=None, full_lengths=None, mapping_revision=None
+    ):
+        # Ordinary one-token decode appends to the original request row.
+        # A prefix rewrite can rebind an already visible page at the same length.
+        remapped = mapping_revision != self._mapping_revision
+        self._mapping_revision = mapping_revision
+        if remapped and owners and owners == self.previous_owners:
+            self.warm_pages.zero_()
+        if remapped or not owners or owners != self.previous_owners:
+            self._warm_layout = None
+        super().prepare_forward(owners)
+        self._next_page_counts = None
+        if (
+            owners
+            and mapping_revision is not None
+            and rows is not None
+            and full_lengths is not None
+            and rows.device.type == full_lengths.device.type == "cpu"
+            and rows.numel() == full_lengths.numel() == len(owners)
+        ):
+            # Key counts by request row: batch reordering preserves the union,
+            # but exchanging counts between two rows may change physical pages.
+            self._next_page_counts = frozenset(
+                (row, (length // 4 + self.page_size - 1) // self.page_size)
+                for row, length in zip(
+                    rows.tolist(), full_lengths.tolist(), strict=True
+                )
+            )
+
+    @eager_on_graph
+    def release(self, pool, layer):
+        super().release(pool, layer)
+        if layer == self.tail_layer and self.track_tail:
+            self._tail_layout = self._step_layout
+        if layer == len(self.host_views) - 1:
+            # The last release also orders the odd-stage relocation to slot 0.
+            # A skipped or interrupted tail cannot advertise a warm page plan.
+            self._warm_layout = self._tail_layout
+            self._step_layout = self._tail_layout = None
 
     def _plan_pages(self, page_table, lengths, lengths_in_full_tokens):
+        counts, self._next_page_counts = self._next_page_counts, None
+        self._step_layout = (
+            (counts, page_table.shape)
+            if counts is not None
+            and lengths_in_full_tokens
+            and len(counts) <= page_table.size(0)
+            else None
+        )
+        previous, self._warm_layout = self._warm_layout, None
+        self._tail_layout = None
+        if self._step_layout is not None and self._step_layout == previous:
+            # pages/count/seen and the CPU ranges still describe the live union.
+            # The completed tail already placed every first-layer page in slot 0.
+            self.track_tail = True
+            self.missing_ranges = self.ranges[:0]
+            self.missing_count.zero_()
+            return
+
         super()._plan_pages(page_table, lengths, lengths_in_full_tokens)
         self.host_seen.copy_(self.seen, non_blocking=True)
         self.host_warm.copy_(self.warm_pages, non_blocking=True)
         self.host_track.copy_(self.track_step, non_blocking=True)
-        # Resolve the physical addresses once per step. All layers share the
-        # plan, and their H2D submissions need no device-to-host synchronization.
+        # Resolve physical addresses on a miss. All layers share these ranges.
         self.stream.synchronize()
         visible = self.host_seen.numpy() != 0
         self.track_tail = bool(self.host_track.item())

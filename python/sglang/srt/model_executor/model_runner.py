@@ -2217,7 +2217,22 @@ class ModelRunner:
                         and self.token_to_kv_pool.layer_transfer_counter is None
                         else None
                     )
-                    index_pool.decode_index.prepare_forward(owners)
+                    cache = index_pool.decode_index
+                    if (
+                        cache.needs_eager_transfers
+                        and owners
+                        and forward_batch.tbo_split_seq_index is None
+                    ):
+                        cache.prepare_forward(
+                            owners,
+                            rows=forward_batch.req_pool_indices_cpu,
+                            full_lengths=forward_batch.seq_lens_cpu,
+                            mapping_revision=getattr(
+                                self.req_to_token_pool, "page_mapping_revision", None
+                            ),
+                        )
+                    else:
+                        cache.prepare_forward(owners)
 
                 if forward_batch.forward_mode.is_decode():
                     forward_batch.hisparse_coordinator = self.hisparse_coordinator

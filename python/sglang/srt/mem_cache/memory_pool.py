@@ -77,6 +77,7 @@ from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+from sglang.srt.mem_cache.kv.requests import RequestTokenMapping
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.kv_vmm_backing import KvVmmBufferOwner
@@ -379,7 +380,7 @@ def _resolve_fused_scale(
     return None
 
 
-class ReqToTokenPool:
+class ReqToTokenPool(RequestTokenMapping):
     """A memory pool that maps a request to its token locations."""
 
     enable_mamba_extra_buffer_lazy: bool = False
@@ -433,9 +434,6 @@ class ReqToTokenPool:
         position are sized to this width."""
         return self.req_to_token.shape[1]
 
-    def write(self, indices, values):
-        self.req_to_token[indices] = values
-
     def available_size(self):
         return len(self.free_slots)
 
@@ -488,6 +486,7 @@ class ReqToTokenPool:
         req.kv.req_pool_idx = None
 
     def clear(self):
+        self.invalidate_page_mapping()
         self.free_slots = list(range(1, self._alloc_size))
         # req_generation must stay monotonic: readers detect row reuse by
         # equality with a generation they stored, so zeroing it here can give a

@@ -3,9 +3,11 @@
 import random
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.mem_cache import allocation
 from sglang.srt.mem_cache.kv.requests import RequestTable, StateTracking
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -69,6 +71,44 @@ class TestRequestTable(CustomTestCase):
                 static.clear()
             self.assertEqual(table.free_slots, static.free_slots)
             self.assertTrue(torch.equal(table.req_generation, static.req_generation))
+
+    def test_decode_append_preserves_page_mapping_revision(self):
+        rows = torch.tensor([1])
+        seq_lens = torch.tensor([2])
+        new_slot = torch.tensor([9])
+        for table in (_table(), ReqToTokenPool(8, 16, "cpu", False)):
+            table.write((1, slice(0, 2)), torch.tensor([3, 4], dtype=torch.int32))
+            revision = table.page_mapping_revision
+            batch = SimpleNamespace(
+                req_to_token_pool=table,
+                seq_lens=seq_lens,
+                seq_lens_cpu=seq_lens,
+                req_pool_indices=rows,
+                req_pool_indices_cpu=rows,
+                model_config=SimpleNamespace(is_encoder_decoder=False),
+                tree_cache=SimpleNamespace(
+                    token_to_kv_pool_allocator=SimpleNamespace(
+                        supports_fused_decode_write=False
+                    )
+                ),
+                maybe_evict_swa=lambda: None,
+                reqs=[],
+            )
+            with (
+                self.subTest(table=type(table).__name__),
+                patch.object(allocation, "_alloc_page_size", return_value=16),
+                patch.object(
+                    allocation, "alloc_paged_token_slots_decode", return_value=new_slot
+                ),
+            ):
+                allocation.alloc_for_decode_default(batch, 1)
+                self.assertEqual(table.req_to_token[1, :3].tolist(), [3, 4, 9])
+                self.assertEqual(table.page_mapping_revision, revision)
+                table.write((1, slice(0, 1)), torch.tensor([7], dtype=torch.int32))
+                self.assertGreater(table.page_mapping_revision, revision)
+                revision = table.page_mapping_revision
+                table.clear()
+                self.assertGreater(table.page_mapping_revision, revision)
 
     def test_alloc_binds_fresh_requests_only(self):
         table = _table()
