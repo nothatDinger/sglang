@@ -176,7 +176,7 @@ def _check_prefill_rank(rank, device, batch_sizes=(512, 513)):
                 backend._score_c4_indexer_on_device(
                     layer, batch, q, weights, ref_physical, ref_raw
                 )
-                assert meta.hisparse_prefill_shard is None
+                assert meta.hisparse_shard is None
             # The prefill score kernel indexes device-local pages. Its TopK
             # must still address this rank's differently ordered physical KV.
             local_keys = payload.to(device).clone()
@@ -224,8 +224,8 @@ def _check_prefill_rank(rank, device, batch_sizes=(512, 513)):
                     backend._score_c4_indexer_on_device(
                         layer, batch, q, weights, physical, raw
                     )
-                    assert meta.hisparse_prefill_shard is not None
-                    owned = meta.hisparse_prefill_shard.rows
+                    assert meta.hisparse_shard is not None
+                    owned = meta.hisparse_shard.rows
                     assert (
                         0
                         < score.call_args.args[2].shape[0]

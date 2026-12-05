@@ -85,7 +85,9 @@ class DecodeIndexCache:
         self._load_host(layer, self.buffers(layer), missing=layer == 0)
         self.ready[layer % len(self.slots)].record(self.stream)
 
-    def _plan_pages(self, page_table, lengths, lengths_in_full_tokens):
+    def _plan_pages(self, page_table, lengths, lengths_in_full_tokens, rows):
+        if rows is not None:
+            page_table, lengths = page_table[rows], lengths[rows]
         collect_index_pages(
             page_table,
             lengths,
@@ -107,12 +109,13 @@ class DecodeIndexCache:
         lengths: torch.Tensor,
         *,
         lengths_in_full_tokens: bool = False,
+        rows: slice | None = None,
     ) -> None:
         # The batch page table is a snapshot of req_to_token. Fork as soon as
         # it is ready so packing and the initial loads overlap attention planning.
         self.stream.wait_stream(self.module.current_stream(self.device))
         with self.module.stream(self.stream):
-            self._plan_pages(page_table, lengths, lengths_in_full_tokens)
+            self._plan_pages(page_table, lengths, lengths_in_full_tokens, rows)
             for layer in range(len(self.slots)):
                 self._prefetch(pool, layer)
             # Only a newly completed tail may advertise pages to a later forward.

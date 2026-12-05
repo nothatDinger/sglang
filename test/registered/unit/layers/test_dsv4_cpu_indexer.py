@@ -704,18 +704,29 @@ class TestC4CPUIndexer(unittest.TestCase):
             patch.object(bcg, "get_device_module", return_value=torch.cpu),
         ):
             cache = decode_index_dma.DMADecodeIndexCache([(host,)], 64, [host])
-            graph = bcg.BreakableCUDAGraph()
-            recorder = Mock(
-                retain_for_replay=bcg._weak_ref_if_tensor,
-                register_eager_call=graph._break_fns.append,
-                end_current_segment=lambda: graph._segments.append(Mock()),
-            )
-            with bcg.use_breakable_capture_recorder(recorder):
-                cache.start_step(pool, table, lengths, lengths_in_full_tokens=True)
-                cache.acquire(0)
-                cache.release(pool, 0)
-                cache.finish_layer(0)
-            recorder.end_current_segment()
+
+            def capture(plan_rows=None):
+                graph = bcg.BreakableCUDAGraph()
+                recorder = Mock(
+                    retain_for_replay=bcg._weak_ref_if_tensor,
+                    register_eager_call=graph._break_fns.append,
+                    end_current_segment=lambda: graph._segments.append(Mock()),
+                )
+                with bcg.use_breakable_capture_recorder(recorder):
+                    cache.start_step(
+                        pool,
+                        table,
+                        lengths,
+                        lengths_in_full_tokens=True,
+                        rows=plan_rows,
+                    )
+                    cache.acquire(0)
+                    cache.release(pool, 0)
+                    cache.finish_layer(0)
+                recorder.end_current_segment()
+                return graph
+
+            graph = capture()
             self.assertEqual(copies, [])
 
             table.copy_(table.new_tensor([[7, 3, 2], [7, -1, 1]]))
@@ -792,6 +803,26 @@ class TestC4CPUIndexer(unittest.TestCase):
             self.assertEqual(sync.call_count, 7)
             self.assertEqual(copies[-1], [[2, 3], [6, 8]])
             self.assertTrue(cache.slots[0][0][1].eq(0).all())
+
+            # The captured TP slice is static, its request and physical pages
+            # are live. Only a count change on this rank can change its plan.
+            graph = capture(slice(1, 2))
+            cache.prepare_forward(None)
+            rows.copy_(rows.new_tensor([1, 2]))
+            lengths.fill_(256)
+            table.copy_(table.new_tensor([[7, 6, 0], [3, 5, 0]]))
+            replay()
+            self.assertEqual(copies[-1], [[3, 4]])
+            local_plan = cache.ranges
+            lengths[0] = 260
+            replay()
+            self.assertIs(cache.ranges, local_plan)
+            rows.copy_(rows.flip(0))
+            table.copy_(table.flip(0))
+            lengths.copy_(lengths.flip(0))
+            replay()
+            self.assertEqual(copies[-1], [[6, 8]])
+            self.assertEqual(cache.count.item(), 2)
 
     def test_dma_ranges_and_backend_validation(self):
         for mask, expected in (

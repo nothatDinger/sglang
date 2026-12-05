@@ -37,7 +37,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
 from sglang.srt.layers.attention.dsv4.metadata import (
-    HiSparsePrefillShard,
+    HiSparseIndexShard,
     NonPagedIndexerPlan,
     PagedIndexerMetadata,
     iter_row_chunks,
@@ -548,6 +548,24 @@ def _is_eager_c4_extend(batch: ForwardBatch, metadata: PagedIndexerMetadata) -> 
     )
 
 
+def _hisparse_row_partition(num_rows: int) -> Optional[RowShard]:
+    parallel = get_parallel()
+    world = parallel.attn_tp_size
+    if world == 1 or parallel.attn_cp_size != 1:
+        return None
+    partition = RowShard(
+        group=parallel.attn_tp_group,
+        rank=parallel.attn_tp_rank,
+        world=world,
+        row_align=1,
+    )
+    # Every rank must take the same collective path, including in a captured
+    # bucket whose last rank may receive only padding at replay.
+    if (world - 1) * partition.rows_per_rank(num_rows) >= num_rows:
+        return None
+    return partition
+
+
 class C4IndexerBackendMixin:
     def __init__(self):
         super().__init__()
@@ -938,6 +956,25 @@ class C4IndexerBackendMixin:
             return pool.c4_indexer_kv_pool.decode_index
         return None
 
+    def _hisparse_decode_partition(
+        self, batch: ForwardBatch, cache: Optional[DecodeIndexCache], num_rows: int
+    ) -> Optional[RowShard]:
+        if (
+            not envs.SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD.get()
+            or cache is None
+            or not cache.needs_eager_transfers
+            or self.hisparse_coordinator is None
+            or self.enable_deepseek_v4_fp4_indexer
+            or batch.forward_mode != ForwardMode.DECODE
+            or batch.spec_info is not None
+            or batch.tbo_parent_token_range is not None
+            or batch.attn_tp_sequence_sharded
+            or batch.positions is None
+            or num_rows != batch._forward_num_tokens()
+        ):
+            return None
+        return _hisparse_row_partition(num_rows)
+
     def _prepare_prefill_index_cache(
         self,
         forward_batch: Optional[ForwardBatch],
@@ -987,7 +1024,7 @@ class C4IndexerBackendMixin:
         metadata: PagedIndexerMetadata,
         num_rows: int,
         topk: int,
-    ) -> Optional[HiSparsePrefillShard]:
+    ) -> Optional[HiSparseIndexShard]:
         # Gate only on settings and shapes shared by the attention-TP group.
         # A 4096-token chunk of one prompt has 4096 independent scoring rows.
         if (
@@ -1008,26 +1045,13 @@ class C4IndexerBackendMixin:
             or not _is_eager_c4_extend(forward_batch, metadata)
         ):
             return None
-        if metadata.hisparse_prefill_shard is not None:
-            return metadata.hisparse_prefill_shard
-        parallel = get_parallel()
-        world = parallel.attn_tp_size
-        if world == 1 or parallel.attn_cp_size != 1:
+        if metadata.hisparse_shard is not None:
+            return metadata.hisparse_shard
+        partition = _hisparse_row_partition(num_rows)
+        if partition is None:
             return None
-        partition = RowShard(
-            group=parallel.attn_tp_group,
-            rank=parallel.attn_tp_rank,
-            world=world,
-            row_align=1,
-        )
-        # Each local paged scoring kernel needs at least one query. This check
-        # uses the last rank's start, so all ranks take the same fallback.
-        if (world - 1) * partition.rows_per_rank(num_rows) >= num_rows:
-            return None
-        metadata.hisparse_prefill_shard = HiSparsePrefillShard.build(
-            metadata, partition
-        )
-        return metadata.hisparse_prefill_shard
+        metadata.hisparse_shard = HiSparseIndexShard.build(metadata, partition)
+        return metadata.hisparse_shard
 
     def _score_c4_indexer_on_device(
         self,
@@ -1051,8 +1075,12 @@ class C4IndexerBackendMixin:
             ].compress_layer_id
             buffers = indexer_metadata.decode_index.buffers(local_layer)
         num_rows, topk = c4_sparse_page_indices.shape
-        shard = self._hisparse_prefill_shard(
-            forward_batch, c4_indexer, indexer_metadata, num_rows, topk
+        shard = (
+            indexer_metadata.hisparse_shard
+            if indexer_metadata.decode_index is not None
+            else self._hisparse_prefill_shard(
+                forward_batch, c4_indexer, indexer_metadata, num_rows, topk
+            )
         )
         if shard is None:
             self._score_c4_rows(
@@ -1069,6 +1097,7 @@ class C4IndexerBackendMixin:
             return
 
         assert isinstance(q_indexer, torch.Tensor)
+        assert num_rows == indexer_metadata.page_table.size(0)
         rows = shard.rows
         local = c4_sparse_page_indices.new_empty(
             (shard.partition.rows_per_rank(num_rows), topk)
@@ -1094,6 +1123,10 @@ class C4IndexerBackendMixin:
         else:
             gathered = raw_indices[:num_rows]
             shard.partition.gather_into(gathered, local)
+            if indexer_metadata.decode_index is not None:
+                # HiSparse swap-in consumes logical positions and writes all
+                # physical attention slots locally, including the remote rows.
+                return
             c4_sparse_page_indices.copy_(gathered)
         topk_page_table_transform_(
             c4_sparse_page_indices,

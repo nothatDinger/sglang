@@ -76,12 +76,14 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
 from sglang.srt.layers.attention.dsv4.indexer import C4IndexerBackendMixin
 from sglang.srt.layers.attention.dsv4.metadata import (
     _LARGE_INDEXER_QUERY_THRESHOLD,
+    HiSparseIndexShard,
     PagedIndexerMetadata,
     copy_metadata,
     expand_index_page_table,
     maybe_copy_inplace,
 )
 from sglang.srt.layers.attention.dsv4.online_c128_mtp import OnlineC128MTPController
+from sglang.srt.layers.attention.dsv4.row_shard import RowShard
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
     SparsePrefillKVBuffer,
@@ -92,7 +94,6 @@ from sglang.srt.layers.attention.dsv4.v41_indexer import (
     CapturedPrefillInputs,
     DecodeInputs,
     PrefillInputs,
-    RowShard,
     make_candidate_indexer,
     make_full_topk_indexer,
 )
@@ -2511,6 +2512,7 @@ class DeepseekV4AttnBackend(
         raw_metadata: DSV4RawDecodeMetadata,
         *,
         decode_index: Optional[DecodeIndexCache] = None,
+        decode_partition: Optional[RowShard] = None,
     ) -> DSV4Metadata:
         req_pool_indices = raw_metadata.req_pool_indices
         seq_lens = raw_metadata.seq_lens
@@ -2524,11 +2526,30 @@ class DeepseekV4AttnBackend(
             out_loc=out_cache_loc,
             need_compress=True,
             decode_index=decode_index if self.has_c4 else None,
+            decode_rows=(
+                decode_partition.local_rows(seq_lens.size(0))
+                if decode_partition is not None
+                else None
+            ),
         )
         indexer_metadata = None
         if self.has_c4:
             indexer_metadata = self.init_forward_metadata_indexer(core_attn_metadata)
             indexer_metadata.decode_index = decode_index
+            if decode_partition is not None:
+                indexer_metadata.hisparse_shard = HiSparseIndexShard.build(
+                    indexer_metadata, decode_partition
+                )
+                rows = indexer_metadata.hisparse_shard.rows
+                logger.debug(
+                    "HiSparse C4 DMA decode TP rank %d/%d preloads and scores "
+                    "request rows [%d, %d) of %d",
+                    decode_partition.rank,
+                    decode_partition.world,
+                    rows.start,
+                    rows.stop,
+                    seq_lens.size(0),
+                )
 
         low = core_attn_metadata.low_ratios
         c1_indexer_metadata = (
@@ -2659,9 +2680,13 @@ class DeepseekV4AttnBackend(
             # prefill graph capture or replay before this batch left behind.
             self.tail_forward_metadata = None
         elif isinstance(self.forward_metadata, DSV4RawDecodeMetadata):
+            decode_index = self._get_decode_index_cache(forward_batch.forward_mode)
             self.forward_metadata = self.make_forward_metadata_from_raw_decode(
                 raw_metadata=self.forward_metadata,
-                decode_index=self._get_decode_index_cache(forward_batch.forward_mode),
+                decode_index=decode_index,
+                decode_partition=self._hisparse_decode_partition(
+                    forward_batch, decode_index, self.forward_metadata.seq_lens.size(0)
+                ),
             )
             self.tail_forward_metadata = None
 
@@ -5070,6 +5095,7 @@ class DeepseekV4AttnBackend(
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
         decode_index: Optional[DecodeIndexCache] = None,
+        decode_rows: Optional[slice] = None,
     ) -> DSV4AttnMetadata:
         small_metadata = (
             not is_prefill
@@ -5106,6 +5132,7 @@ class DeepseekV4AttnBackend(
                 prep.page_table,
                 seq_lens_casual,
                 lengths_in_full_tokens=True,
+                rows=decode_rows,
             )
 
         raw_positions = prep.positions_casual

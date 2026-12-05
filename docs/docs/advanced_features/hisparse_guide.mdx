@@ -74,6 +74,19 @@ For example, run `export SGLANG_DSV4_C4_INDEX_H2D_BACKEND=dma` before your usual
 
 For stable single-token decode, DMA reuses the CPU ranges and the device page list without reading back the masks or synchronizing the transfer stream for planning. The first newly visible C4 page, a change in request ownership, or a rewrite of the request table triggers a fresh plan. Each CSA layer still transfers its own index keys and scales. For a throughput comparison, use the same decode graph backend, concurrent request limit, batch, and sequence lengths for each transport.
 
+To split FP8 DMA preload and scoring by request during decode, set both variables before launching the server.
+
+```bash
+export SGLANG_DSV4_C4_INDEX_H2D_BACKEND=dma
+export SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD=1
+```
+
+Each attention TP rank preloads the visible index pages for its request rows into the two staging slots. Each CSA layer all-gathers the selected request-relative positions, then each rank performs its own HiSparse KV swap-in. Every rank updates the host index for all requests, so a request can change ranks between steps. With TP4 and 64 equally long requests on disjoint pages, each rank loads 16 requests’ worth of index data per layer. Shared prefixes and uneven lengths affect the byte savings.
+
+Sharding defaults to off. It supports single-token decode with replicated queries on NVIDIA CUDA, attention TP greater than one, and attention CP of one. Small batches that cannot give each rank a scoring row use replicated preload and scoring. To compare the two modes, toggle `SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD` between `0` and `1` with the same batch and graph settings.
+
+The startup log reports the index slot capacity and bytes per index page. For FP8 with 256 full tokens per page, each index page contains 64 compressed keys and their scales (8,448 bytes). With `--log-level debug`, each rank logs its assigned row range and, when it rebuilds the DMA plan, `visible_index_pages`, `max_index_page_id`, and `index_slot_pages`.
+
 During eager FP8 prefill on NVIDIA GPUs with attention TP and `attn_cp_size=1`, each GPU scores a share of the query tokens in eligible chunks of at least 512 rows. Each GPU reads its local device copy of the keys. The ranks exchange the selected logical positions and map them through their own attention page tables. For example, a 4096-token chunk from one prompt gives each of eight attention TP ranks 512 queries to score. To compare input throughput with replicated scoring, set `SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD=0` and use the same `--chunked-prefill-size` for both runs.
 
 To track progress, start the server with `SGLANG_LOG_FORWARD_ITERS=1`. The periodic decode log includes the forward iteration and generation throughput. The `#full token` and `#gpu token` fields report cache pool occupancy.

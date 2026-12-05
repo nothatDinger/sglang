@@ -689,7 +689,14 @@ class DeepSeekV4IndexerPool(KVCache):
                         )
                     else:
                         self.decode_index = DecodeIndexCache(layers, self.page_size)
-                    logger.info("HiSparse C4 decode index H2D backend: %s", backend)
+                    logger.info(
+                        "HiSparse C4 decode index H2D backend: %s, index_slot_pages=%d, "
+                        "index_page_bytes=%d, index_slots=%d",
+                        backend,
+                        num_pages,
+                        page_bytes,
+                        len(self.decode_index.slots),
+                    )
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError()

@@ -1,5 +1,6 @@
 """Sparse copy-engine transfers for the host-backed decode index."""
 
+import logging
 from functools import cache
 
 import numpy as np
@@ -10,6 +11,8 @@ from sglang.srt.layers.attention.dsv4.decode_index_cache import DecodeIndexCache
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @cache
@@ -75,9 +78,8 @@ class DMADecodeIndexCache(DecodeIndexCache):
             and rows.device.type == full_lengths.device.type == "cpu"
             and rows.numel() == full_lengths.numel() == len(owners)
         ):
-            # Key counts by request row: batch reordering preserves the union,
-            # but exchanging counts between two rows may change physical pages.
-            self._next_page_counts = frozenset(
+            # Preserve batch order until replay selects this rank's row slice.
+            self._next_page_counts = tuple(
                 (row, (length // 4 + self.page_size - 1) // self.page_size)
                 for row, length in zip(
                     rows.tolist(), full_lengths.tolist(), strict=True
@@ -95,15 +97,18 @@ class DMADecodeIndexCache(DecodeIndexCache):
             self._warm_layout = self._tail_layout
             self._step_layout = self._tail_layout = None
 
-    def _plan_pages(self, page_table, lengths, lengths_in_full_tokens):
+    def _plan_pages(self, page_table, lengths, lengths_in_full_tokens, rows):
         counts, self._next_page_counts = self._next_page_counts, None
-        self._step_layout = (
-            (counts, page_table.shape)
-            if counts is not None
+        self._step_layout = None
+        if (
+            counts is not None
             and lengths_in_full_tokens
             and len(counts) <= page_table.size(0)
-            else None
-        )
+        ):
+            # Reordering within a shard preserves its page union. Moving a
+            # request across shards changes it, even at the same batch size.
+            local_counts = counts if rows is None else counts[rows]
+            self._step_layout = (frozenset(local_counts), page_table.shape)
         previous, self._warm_layout = self._warm_layout, None
         self._tail_layout = None
         if self._step_layout is not None and self._step_layout == previous:
@@ -114,7 +119,7 @@ class DMADecodeIndexCache(DecodeIndexCache):
             self.missing_count.zero_()
             return
 
-        super()._plan_pages(page_table, lengths, lengths_in_full_tokens)
+        super()._plan_pages(page_table, lengths, lengths_in_full_tokens, rows)
         self.host_seen.copy_(self.seen, non_blocking=True)
         self.host_warm.copy_(self.warm_pages, non_blocking=True)
         self.host_track.copy_(self.track_step, non_blocking=True)
@@ -123,6 +128,15 @@ class DMADecodeIndexCache(DecodeIndexCache):
         visible = self.host_seen.numpy() != 0
         self.track_tail = bool(self.host_track.item())
         self.ranges = _page_ranges(visible)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "HiSparse C4 DMA plan: visible_index_pages=%d, max_index_page_id=%d, "
+                "index_slot_pages=%d, ranges=%d",
+                np.count_nonzero(visible),
+                int(self.ranges[-1, 1]) - 1 if self.ranges.numel() else -1,
+                visible.size,
+                self.ranges.size(0),
+            )
         self.missing_ranges = (
             _page_ranges(visible & (self.host_warm.numpy() == 0))
             if self.track_tail

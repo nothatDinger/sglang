@@ -2213,6 +2213,8 @@ class Envs:
     SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD = EnvBool(False)
     # H2D transport for the two decode index slots: triton, hisparse, or dma.
     SGLANG_DSV4_C4_INDEX_H2D_BACKEND = EnvStr("triton")
+    # Partition FP8 DMA preload and decode scoring by request within attention TP.
+    SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD = EnvBool(False)
     # Auto for GLM-5.3 checkpoints. An explicit value also identifies renamed
     # local checkpoints sharing GlmMoeDsaForCausalLM with earlier GLM models.
     SGLANG_GLM_INDEX_OFFLOAD = EnvBool(None)

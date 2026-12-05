@@ -14,7 +14,7 @@ from sglang.srt.layers.attention.dsv4.indexer import (
     topk_transform_pytorch_vectorized,
 )
 from sglang.srt.layers.attention.dsv4.metadata import (
-    HiSparsePrefillShard,
+    HiSparseIndexShard,
     NonPagedIndexerPlan,
     PagedIndexerMetadata,
     iter_row_chunks,
@@ -67,7 +67,7 @@ class TestDSV4PagedIndexerMetadata(CustomTestCase):
             meta = PagedIndexerMetadata(
                 256, 64, torch.zeros(4097, 128, dtype=torch.int32), lengths, True
             )
-            shard = HiSparsePrefillShard.build(meta, partition)
+            shard = HiSparseIndexShard.build(meta, partition)
         self.assertEqual(shard.rows, slice(3591, 4097))
         local = lengths[shard.rows]
         self.assertEqual(plan_logits.call_count, 2)

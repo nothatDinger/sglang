@@ -183,30 +183,32 @@ class NonPagedIndexerPlan:
 
 
 @dataclass
-class HiSparsePrefillShard:
+class HiSparseIndexShard:
     partition: RowShard
     rows: slice
     local_metadata: PagedIndexerMetadata
-    # The prefill table has one row per query token. Each rank maps the
-    # gathered request-relative selections through its own physical pages.
+    # Each rank maps gathered logical selections through its own physical pages.
     row_batch: torch.Tensor
 
     @classmethod
     def build(
         cls, metadata: PagedIndexerMetadata, partition: RowShard
-    ) -> HiSparsePrefillShard:
+    ) -> HiSparseIndexShard:
         num_rows = metadata.page_table.size(0)
         rows = partition.local_rows(num_rows)
         # Both kernel schedules use row-relative offsets. All CSA layers in
         # this forward reuse the schedules built for this rank's rows.
+        local = replace(
+            metadata,
+            page_table=metadata.page_table[rows],
+            compressed_seq_lens=metadata.compressed_seq_lens[rows],
+        )
+        # The last local MQA read releases the staging slot before TopK/gather.
+        local.decode_index = metadata.decode_index
         return cls(
             partition=partition,
             rows=rows,
-            local_metadata=replace(
-                metadata,
-                page_table=metadata.page_table[rows],
-                compressed_seq_lens=metadata.compressed_seq_lens[rows],
-            ),
+            local_metadata=local,
             row_batch=torch.arange(
                 num_rows, device=metadata.page_table.device, dtype=torch.int32
             ),
@@ -242,7 +244,7 @@ class PagedIndexerMetadata:
     prefill_index: Optional[PrefillIndexBatch] = field(
         init=False, repr=False, default=None
     )
-    hisparse_prefill_shard: Optional[HiSparsePrefillShard] = field(
+    hisparse_shard: Optional[HiSparseIndexShard] = field(
         init=False, repr=False, default=None
     )
     # Decided once per forward and shared by every layer's indexer call.
@@ -443,7 +445,7 @@ class PagedIndexerMetadata:
             "mqa_logits_budget_bytes",
             "topk_metadata_chunks",
             "decode_index",
-            "hisparse_prefill_shard",
+            "hisparse_shard",
             "prefill_index",
         ]
         copy_metadata(
@@ -463,7 +465,7 @@ class PagedIndexerMetadata:
             assign_fields=assign_fields,
         )
         self.nonpaged_plan = None
-        self.hisparse_prefill_shard = None
+        self.hisparse_shard = None
 
 
 def maybe_copy_inplace(dst, *, src) -> None:
