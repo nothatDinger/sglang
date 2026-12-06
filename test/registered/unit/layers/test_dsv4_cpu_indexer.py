@@ -1,5 +1,5 @@
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -549,6 +549,157 @@ class TestC4CPUIndexer(unittest.TestCase):
         self.assertEqual(
             main.wait_stream.call_args_list, [call(kv), call(compressor), call(indexer)]
         )
+
+    def test_c4_prepare_overlap_dispatch(self):
+        from sglang.srt.models import deepseek_v4 as model
+
+        x = torch.empty(64, 1)
+        layer = Mock(
+            use_mega_attention=True, n_local_heads=16, _multi_stream_bs_limit=64
+        )
+        layer._forward_prepare.return_value = (x, None)
+        backend = Mock(forward_metadata=None)
+        dma = SimpleNamespace(needs_eager_transfers=True)
+        with (
+            patch.multiple(
+                model,
+                _is_cuda=True,
+                _is_hip=False,
+                _is_npu=False,
+                get_platform=lambda: SimpleNamespace(is_blackwell=False),
+                get_is_capture_mode=lambda: True,
+                is_cp_active=lambda _: False,
+                get_attn_tp_context=lambda: SimpleNamespace(input_scattered=False),
+                get_attn_backend=lambda: backend,
+            ),
+            envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(True),
+        ):
+            for staging, flag, ratio, breakable, mode, expected in (
+                (None, None, 4, True, ForwardMode.DECODE, "multi"),
+                (None, False, 4, True, ForwardMode.DECODE, "serial"),
+                (None, True, 4, True, ForwardMode.DECODE, "multi"),
+                (dma, None, 4, True, ForwardMode.DECODE, "serial"),
+                (dma, False, 4, True, ForwardMode.DECODE, "serial"),
+                (dma, True, 4, True, ForwardMode.DECODE, "dma"),
+                (dma, False, 128, True, ForwardMode.DECODE, "multi"),
+                (None, False, 4, False, ForwardMode.DECODE, "multi"),
+                (None, False, 4, True, ForwardMode.EXTEND, "multi"),
+            ):
+                layer.reset_mock()
+                layer.compress_ratio = ratio
+                backend._get_decode_index_cache.return_value = staging
+                batch = SimpleNamespace(forward_mode=mode, spec_info=None)
+                with (
+                    self.subTest(
+                        staging=staging,
+                        flag=flag,
+                        ratio=ratio,
+                        mode=mode,
+                        bcg=breakable,
+                    ),
+                    envs.SGLANG_DSV4_C4_DECODE_PREPARE_OVERLAP.override(flag),
+                    patch.object(
+                        model, "is_in_breakable_cuda_graph", return_value=breakable
+                    ),
+                ):
+                    model.MQALayer.forward(layer, x, x, batch)
+                    if expected == "serial":
+                        layer._forward_prepare.assert_called_once()
+                        layer._forward_prepare_multi_stream.assert_not_called()
+                    else:
+                        layer._forward_prepare_multi_stream.assert_called_once()
+                        self.assertEqual(
+                            layer._forward_prepare_multi_stream.call_args.kwargs[
+                                "overlap_dma_prepare"
+                            ],
+                            expected == "dma",
+                        )
+
+    def test_dma_overlap_joins_before_each_capture_break(self):
+        from sglang.srt.models.deepseek_v4 import MQALayer
+
+        main, kv, core, attn_q = (Mock() for _ in range(4))
+        active = main
+
+        @contextmanager
+        def use_stream(stream):
+            nonlocal active
+            previous, active = active, stream
+            try:
+                yield
+            finally:
+                active = previous
+
+        x = torch.ones(64, 1)
+        cache = object.__new__(decode_index_dma.DMADecodeIndexCache)
+        cache.host_views = [(x,)] * 21
+        cache.slots = cache.host_views[:2]
+        backend = C4IndexerBackendMixin()
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        layer = Mock(fuse_wqa_wkv=True, alt_streams=[kv, core, attn_q])
+        layer.wqkv_a.return_value = (x, None)
+        layer._compute_q_a.return_value = (x, x)
+
+        def on_stream(stream, result=None):
+            def run(*args, **kwargs):
+                self.assertIs(active, stream)
+                return result
+
+            return run
+
+        q = Mock()
+        layer._compute_q_b.side_effect = on_stream(attn_q, q)
+        layer._compute_kv_to_cache.side_effect = on_stream(kv)
+        backend.forward_core_compressor = on_stream(core)
+        indexer = Mock()
+        indexer.compute_weights.side_effect = on_stream(main, x)
+        indexer.compute_q.side_effect = on_stream(main, (x, x))
+
+        def compress(**kwargs):
+            self.assertIs(active, main)
+            self.assertEqual(
+                main.wait_stream.call_args_list, [call(kv), call(core), call(attn_q)]
+            )
+            cache.acquire(layer.layer_id)
+
+        def run_indexer(attention_prep_streams, **kwargs):
+            main.wait_stream.assert_not_called()
+            backend._forward_prepare_normal(
+                x,
+                x,
+                indexer,
+                x,
+                batch,
+                compressor_input=x,
+                attention_prep_streams=attention_prep_streams,
+            )
+            cache.release(None, layer.layer_id)
+            cache.finish_layer(layer.layer_id)
+
+        backend.forward_indexer_compressor = compress
+        layer.indexer.side_effect = run_indexer
+        recorder = Mock(
+            retain_for_replay=lambda obj: obj,
+            end_current_segment=on_stream(main),
+            begin_next_segment=on_stream(main),
+        )
+        with (
+            patch.object(torch.cuda, "current_stream", side_effect=lambda: active),
+            patch.object(torch.cuda, "stream", side_effect=use_stream),
+            bcg.use_breakable_capture_recorder(recorder),
+        ):
+            cache.start_step(None, x, x)
+            for i in range(len(cache.host_views)):
+                layer.layer_id = i
+                main.wait_stream.reset_mock()
+                self.assertIs(
+                    MQALayer._forward_prepare_multi_stream(
+                        layer, x, x, batch, backend, overlap_dma_prepare=True
+                    ),
+                    q,
+                )
+        self.assertEqual(recorder.register_eager_call.call_count, 44)
+        q.record_stream.assert_called_with(main)
 
     def test_cpu_topk_uses_live_inputs_on_each_replay(self):
         table = torch.full((2, 2), -1, dtype=torch.int32)

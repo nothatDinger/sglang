@@ -1952,6 +1952,8 @@ class MQALayer(MqaAttentionBase):
         attn_backend,
         q_out: Optional[torch.Tensor] = None,
         x_quant=None,
+        *,
+        overlap_dma_prepare: bool = False,
     ) -> torch.Tensor:
         assert self.alt_streams is not None
         assert len(self.alt_streams) >= 3
@@ -1962,7 +1964,7 @@ class MQALayer(MqaAttentionBase):
         stream_indexer = self.alt_streams[2]
         stream_kv.wait_stream(current_stream)
         stream_compressor.wait_stream(current_stream)
-        if self.indexer is not None:
+        if self.indexer is not None and not overlap_dma_prepare:
             stream_indexer.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
@@ -1973,7 +1975,7 @@ class MQALayer(MqaAttentionBase):
             qkv_a_ready = current_stream.record_event()
 
         q_lora, q_for_wqb = self._compute_q_a(x_linear, qkv_a=qkv_a)
-        if self.indexer is not None:
+        if self.indexer is not None and not overlap_dma_prepare:
             q_lora_ready = current_stream.record_event()
             with torch.cuda.stream(stream_indexer):
                 self.indexer(
@@ -1998,6 +2000,23 @@ class MQALayer(MqaAttentionBase):
                 attn_backend.forward_core_compressor(
                     x, forward_batch, self.layer_id, self.compressor
                 )
+
+        if overlap_dma_prepare:
+            # The indexer's acquire/release split the graph on its capture
+            # stream. Use the spare indexer stream for attention Q instead.
+            stream_indexer.wait_stream(current_stream)
+            with torch.cuda.stream(stream_indexer):
+                q = self._compute_q_b(q_for_wqb, positions, q_out)
+            # Attention consumes Q on main after the indexer returns.
+            q.record_stream(current_stream)
+            self.indexer(
+                x=x,
+                q_lora=q_lora,
+                forward_batch=forward_batch,
+                attn_backend=attn_backend,
+                attention_prep_streams=(stream_kv, stream_compressor, stream_indexer),
+            )
+            return q
 
         q = self._compute_q_b(q_for_wqb, positions, q_out)
         current_stream.wait_stream(stream_kv)
@@ -2752,17 +2771,28 @@ class MQALayer(MqaAttentionBase):
             and not self.is_dsv41
         )
 
+        overlap_dma_prepare = False
         if (
             _is_cuda
             and enable_multi_stream
             and self.compress_ratio == 4
             and is_in_breakable_cuda_graph()
+            and forward_batch.forward_mode.is_decode()
         ):
-            # A host-issued DMA break closes the current capture segment. Keep
-            # those boundaries on the capture stream, including the compressor
-            # that first acquires the index slot. DMA itself uses its side stream.
+            overlap = envs.SGLANG_DSV4_C4_DECODE_PREPARE_OVERLAP.get()
             staging = attn_backend._get_decode_index_cache(forward_batch.forward_mode)
             if staging is not None and staging.needs_eager_transfers:
+                overlap_dma_prepare = (
+                    overlap is True and forward_batch.spec_info is None
+                )
+                enable_multi_stream = overlap_dma_prepare
+            elif (
+                overlap is False
+                and staging is None
+                and attn_backend.hisparse_coordinator is not None
+                and forward_batch.spec_info is None
+            ):
+                # GPU-resident HiSparse control for the serial DMA prepare path.
                 enable_multi_stream = False
 
         low_ratio_multi_stream = (
@@ -2909,6 +2939,7 @@ class MQALayer(MqaAttentionBase):
                     attn_backend,
                     q_out,
                     x_quant=x_quant,
+                    overlap_dma_prepare=overlap_dma_prepare,
                 )
             kv = None
         elif low_ratio_multi_stream:

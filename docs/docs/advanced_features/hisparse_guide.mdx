@@ -70,7 +70,7 @@ Set `SGLANG_DSV4_C4_INDEX_H2D_BACKEND` before launching the server to select how
 | `hisparse` | CUDA, ROCm | Reuses HiSparse's planned-copy kernel. Each item is one packed index page, including scales. |
 | `dma` | NVIDIA CUDA | Coalesces adjacent visible pages and issues `cudaMemcpyAsync` from pinned host memory on the transfer stream. Consecutive single-token decode steps reuse the page ranges while request ownership and the visible pages stay stable. |
 
-For example, run `export SGLANG_DSV4_C4_INDEX_H2D_BACKEND=dma` before your usual HiSparse launch command. DMA uses breakable decode graphs to submit the current batch's transfers on every replay. CSA preparation runs on the capture stream and DMA runs on the transfer stream. Eager decode also supports DMA.
+For example, run `export SGLANG_DSV4_C4_INDEX_H2D_BACKEND=dma` before your usual HiSparse launch command. DMA uses breakable decode graphs to submit the current batch's transfers on the transfer stream at every replay. Eager decode also supports DMA.
 
 For stable single-token decode, DMA reuses the CPU ranges and the device page list without reading back the masks or synchronizing the transfer stream for planning. The first newly visible C4 page, a change in request ownership, or a rewrite of the request table triggers a fresh plan. Each CSA layer still transfers its own index keys and scales. For a throughput comparison, use the same decode graph backend, concurrent request limit, batch, and sequence lengths for each transport.
 
@@ -85,7 +85,19 @@ Each attention TP rank preloads the visible index pages for its request rows int
 
 Sharding defaults to off. It supports single-token decode with replicated queries on NVIDIA CUDA, attention TP greater than one, and attention CP of one. Small batches that cannot give each rank a scoring row use replicated preload and scoring. To compare the two modes, toggle `SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD` between `0` and `1` with the same batch and graph settings.
 
-The startup log reports the index slot capacity and bytes per index page. For FP8 with 256 full tokens per page, each index page contains 64 compressed keys and their scales (8,448 bytes). With `--log-level debug`, each rank logs its assigned row range and, when it rebuilds the DMA plan, `visible_index_pages`, `max_index_page_id`, and `index_slot_pages`.
+For a C4 preparation A/B on NVIDIA CUDA, use `--cuda-graph-backend-decode breakable` and keep `SGLANG_OPT_USE_MULTI_STREAM_OVERLAP=1` (the CUDA default). Set `SGLANG_DSV4_C4_DECODE_PREPARE_OVERLAP` before starting each server. It applies to ordinary HiSparse C4 decode with a GPU-resident index or DMA preload.
+
+| Setting | GPU-resident index | DMA preload |
+| --- | --- | --- |
+| Unset | Standard multi-stream preparation | Serial preparation |
+| `0` | Serial preparation | Serial preparation |
+| `1` | Standard multi-stream preparation | Attention Q, KV and core compression overlap the index query and weight projections within one graph segment. |
+
+In the DMA overlap run, the capture stream joins the preparation streams before the index compressor acquires its slot. The slot release after scoring starts the next prefetch on the transfer stream. With 21 local CSA layers, both DMA settings use 44 eager index callbacks per step.
+
+With decode TP sharding enabled, set `SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD_Q=1` to project the index queries and weights for the rows owned by each rank. With the standard BF16 or native FP8 linears, TP4 and batch size 64, this projects 16 rows per rank. The index compressor still appends all 64 rows and each rank swaps attention KV for all 64 requests. Adapter-wrapped linears, other quantizers and cached full-batch quantized inputs keep full-batch projections and use sharded scoring. The option defaults to `0` and can be measured independently of preparation overlap.
+
+The startup log reports the index slot capacity and bytes per index page. For FP8 with 256 full tokens per page, each index page contains 64 compressed keys and their scales (8,448 bytes). With `--log-level debug`, the first local CSA layer reports the selected preparation path, `index_projection_rows` and `batch_rows` during eager execution and graph capture. Each rank also logs its assigned row range and, when it rebuilds the DMA plan, `visible_index_pages`, `max_index_page_id`, and `index_slot_pages`.
 
 During eager FP8 prefill on NVIDIA GPUs with attention TP and `attn_cp_size=1`, each GPU scores a share of the query tokens in eligible chunks of at least 512 rows. Each GPU reads its local device copy of the keys. The ranks exchange the selected logical positions and map them through their own attention page tables. For example, a 4096-token chunk from one prompt gives each of eight attention TP ranks 512 queries to score. To compare input throughput with replicated scoring, set `SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD=0` and use the same `--chunked-prefill-size` for both runs.
 

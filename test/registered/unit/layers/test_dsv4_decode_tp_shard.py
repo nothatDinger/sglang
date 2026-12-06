@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -91,10 +92,12 @@ def _check_decode(rank, world, device, stack):
         else:
             host = view = torch.empty(shape, dtype=torch.uint8)
         host.zero_()
-        host[:, : page * 128].view(c4.FP8_DTYPE).view(num_pages, page, 128)[..., 0] = 1
+        keys = host[:, : page * 128].view(c4.FP8_DTYPE).view(num_pages, page, 128)
+        keys[..., 0] = 1
+        keys[..., 1] = torch.where(torch.arange(page) % 2 == 0, 1, -1)
         # Distinct per-layer, per-request selections with a unique top-k cutoff.
         scales = (tokens + torch.arange(bs)[:, None] * 31 + layer * 71) % tokens.numel()
-        scales = (scales.float() + 1) / 512
+        scales = (scales.float() + 128) / 512
         scales[:, -1] = 0  # The compressor appends this row in the first live step.
         host[:, page * 128 :].view(torch.float32)[table.flatten()] = scales.view(
             -1, page
@@ -138,7 +141,11 @@ def _check_decode(rank, world, device, stack):
     append_loc = torch.zeros_like(order)
     heads = 64 if native else 2
     q = torch.zeros(bs, heads, 128, device=device)
-    q[..., 0] = 1
+    # Alternate the preferred key group between rows and between TP shards.
+    q[..., 0] = 1.125
+    row_ids = torch.arange(bs, device=device)
+    owners = row_ids // ((bs + world - 1) // world)
+    q[..., 1] = torch.where((row_ids + owners) % 2 == 0, 1, -1)[:, None]
     q = q.to(c4.FP8_DTYPE)
     weights = torch.full((bs, heads, 1), 1 / heads, device=device)
     key = q[0, 0].view(torch.uint8)
@@ -147,13 +154,32 @@ def _check_decode(rank, world, device, stack):
     logical = torch.empty((layers, bs, topk), dtype=torch.int32, device=device)
     physical = torch.empty_like(logical)
 
-    def prepare(c4_indexer, **kwargs):
-        (slot,) = cache.acquire(c4_indexer.layer_id)
+    def project_weights(x, skip_scale):
+        expected = q[projection_rows()]
+        assert (
+            skip_scale
+            and x.shape == expected.shape
+            and x.data_ptr() == expected.data_ptr()
+        )
+        return weights[projection_rows()].squeeze(2).clone()
+
+    def project_query(x, positions, projected_weights, quant):
+        expected = q[projection_rows()]
+        assert x.shape == expected.shape and x.data_ptr() == expected.data_ptr()
+        pos = backend.forward_metadata.core_metadata.positions[projection_rows()]
+        assert positions.data_ptr() == pos.data_ptr() and positions.shape == pos.shape
+        assert quant is (full_quant if cached_quant else None)
+        return x.clone(), projected_weights.unsqueeze(2)
+
+    def compress(x, layer_id, **kwargs):
+        assert x.shape == q.shape and x.data_ptr() == q.data_ptr()
+        if overlap:
+            joined[layer_id].copy_(side_outputs)
+        (slot,) = cache.acquire(layer_id)
         p, k = append_loc // page, append_loc % page
         slot[:, : page * 128].view(num_pages, page, 128)[p, k] = key
         slot[:, page * 128 :].view(torch.float32)[p, k] = 8
-        cache.back_up(c4_indexer.layer_id, append_loc, fp4=False, preshuffle=False)
-        return q, weights
+        cache.back_up(layer_id, append_loc, fp4=False, preshuffle=False)
 
     def swap(layer_id, top_k_result, **kwargs):
         logical[layer_id].copy_(top_k_result)
@@ -164,7 +190,7 @@ def _check_decode(rank, world, device, stack):
         physical[layer_id].copy_(swap_output)
         return swap_output
 
-    backend._forward_prepare_normal = prepare
+    backend.forward_indexer_compressor = compress
     backend.hisparse_coordinator = SimpleNamespace(
         raw_indices_buffer=raw, swap_in_selected_pages=swap
     )
@@ -179,13 +205,67 @@ def _check_decode(rank, world, device, stack):
         out_cache_loc=None,
     )
     raw_meta = v4.DSV4RawDecodeMetadata(order, lengths, append_loc)
+    full_quant = object()
+    # TP sharding, local projection flag, stream overlap, cached packed input.
+    modes = [
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, False, False),
+        (True, True, False, True),
+    ]
+    if device.type == "cuda":
+        from sglang.srt.models.deepseek_v4 import MQALayer
+
+        modes.extend(((True, False, True, False), (True, True, True, False)))
+        streams = [torch.cuda.Stream(device) for _ in range(3)]
+        # GPU writes on all three side streams must be visible before acquire
+        # on capture and on each replay as the batch and append locations change.
+        side_outputs = order.new_empty((3, bs))
+        joined = order.new_empty((layers, 3, bs))
+        backend.forward_core_compressor = lambda *args: side_outputs[1].copy_(lengths)
+
+    def projection_rows():
+        if project_locally and sharded and not cached_quant:
+            return backend.forward_metadata.indexer_metadata.hisparse_shard.rows
+        return slice(0, bs)
 
     def step():
         backend.forward_metadata = raw_meta
         backend.init_forward_metadata_in_graph(batch)
         for layer in range(layers):
-            indexer = SimpleNamespace(layer_id=layer, use_fp4_indexer=False)
-            backend.forward_c4_indexer(q, q, indexer, batch)
+            indexer = SimpleNamespace(
+                layer_id=layer,
+                use_fp4_indexer=False,
+                compressor=None,
+                alt_streams=None,
+                supports_sharded_projections=True,
+                compute_q=project_query,
+                compute_weights=project_weights,
+            )
+            if overlap:
+                attention = SimpleNamespace(
+                    layer_id=layer,
+                    fuse_wqa_wkv=False,
+                    alt_streams=streams,
+                    indexer=partial(c4.C4Indexer.forward, indexer),
+                    compressor=object(),
+                    _compute_q_a=lambda x, **kw: (x, x),
+                    _compute_q_b=lambda *args: side_outputs[2].copy_(append_loc),
+                    _compute_kv_to_cache=lambda *args, **kw: side_outputs[0].copy_(
+                        order
+                    ),
+                )
+                MQALayer._forward_prepare_multi_stream(
+                    attention, q, order, batch, backend, overlap_dma_prepare=True
+                )
+            else:
+                backend.forward_c4_indexer(
+                    q,
+                    q,
+                    indexer,
+                    batch,
+                    q_lora_quant=full_quant if cached_quant else None,
+                )
 
     def prepare_forward(live):
         rows = order[:live].cpu()
@@ -197,8 +277,11 @@ def _check_decode(rank, world, device, stack):
         )
 
     ref = []
-    for sharded in (False, True):
-        with envs.SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD.override(sharded):
+    for sharded, project_locally, overlap, cached_quant in modes:
+        with (
+            envs.SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD.override(sharded),
+            envs.SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD_Q.override(project_locally),
+        ):
             for host, original in zip(hosts, originals, strict=True):
                 host.copy_(original)
             cache.prepare_forward(None)
@@ -215,6 +298,7 @@ def _check_decode(rank, world, device, stack):
                 graph = bcg.BreakableCUDAGraph()
                 with bcg.BreakableCUDAGraphCapture(graph, stream=torch.cuda.Stream()):
                     step()
+                assert len(graph._break_fns) == 2 + 2 * layers
                 run = graph.replay
 
             for i, live in enumerate((bs, bs, bs, bs - 1)):
@@ -231,6 +315,9 @@ def _check_decode(rank, world, device, stack):
                 copied_pages.clear()
                 run()
                 result = (logical.cpu().sort().values, physical.cpu().sort().values)
+                if overlap:
+                    expected = torch.stack((order, lengths, append_loc))
+                    torch.testing.assert_close(joined, expected.expand_as(joined))
                 expected_pages = table[
                     order.cpu()[rows.start : min(rows.stop, live)]
                 ].flatten()
@@ -325,6 +412,28 @@ def test_decode_shard_eligibility():
             ):
                 with patch.object(obj, field, value):
                     assert partition() is None
+
+
+def test_decode_projection_accepts_row_independent_linears():
+    from sglang.srt.layers.linear import ReplicatedLinear
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    def linear(method):
+        layer = ReplicatedLinear.__new__(ReplicatedLinear)
+        torch.nn.Module.__init__(layer)
+        layer.quant_method = method
+        return layer
+
+    indexer = c4.C4Indexer.__new__(c4.C4Indexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.wq_b = linear(Fp8LinearMethod.__new__(Fp8LinearMethod))
+    indexer.weights_proj = linear(UnquantizedLinearMethod())
+    assert indexer.supports_sharded_projections
+    indexer.weights_proj.quant_method = object()
+    assert not indexer.supports_sharded_projections
+    indexer.weights_proj = torch.nn.Identity()
+    assert not indexer.supports_sharded_projections
 
 
 @pytest.mark.skipif(

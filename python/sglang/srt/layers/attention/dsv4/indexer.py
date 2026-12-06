@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -78,6 +79,8 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
+
+logger = logging.getLogger(__name__)
 
 FP8_DTYPE = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
@@ -586,6 +589,8 @@ class C4IndexerBackendMixin:
         alt_streams: Optional[List[torch.cuda.Stream]] = None,
         q_lora_ready: Optional[torch.cuda.Event] = None,
         skip_compressor: bool = False,
+        *,
+        compressor_input: torch.Tensor,
     ) -> Tuple[IndexerQuery, torch.Tensor]:
         if TYPE_CHECKING:
             assert isinstance(self, CompressorBackendMixin)
@@ -601,7 +606,7 @@ class C4IndexerBackendMixin:
 
         if not skip_compressor:
             self.forward_indexer_compressor(
-                x=x,
+                x=compressor_input,
                 forward_batch=forward_batch,
                 layer_id=c4_indexer.layer_id,
                 compressor=c4_indexer.compressor,
@@ -633,15 +638,25 @@ class C4IndexerBackendMixin:
         forward_batch: ForwardBatch,
         skip_compressor: bool = False,
         q_lora_quant=None,
+        *,
+        compressor_input: torch.Tensor,
+        attention_prep_streams: tuple[torch.cuda.Stream, ...] = (),
     ) -> Tuple[IndexerQuery, torch.Tensor]:
         if TYPE_CHECKING:
             assert isinstance(self, CompressorBackendMixin)
 
         weights = c4_indexer.compute_weights(x, skip_scale=True)
         q, weights = c4_indexer.compute_q(q_lora, positions, weights, q_lora_quant)
+        if attention_prep_streams:
+            # Q/weights overlap attention Q, KV and the core compressor. Close
+            # every fork in this segment before the index compressor acquires
+            # its DMA slot. Later graph breaks and TP collectives stay on main.
+            current = torch.cuda.current_stream()
+            for stream in attention_prep_streams:
+                current.wait_stream(stream)
         if not skip_compressor:
             self.forward_indexer_compressor(
-                x=x,
+                x=compressor_input,
                 forward_batch=forward_batch,
                 layer_id=c4_indexer.layer_id,
                 compressor=c4_indexer.compressor,
@@ -821,6 +836,7 @@ class C4IndexerBackendMixin:
         q_lora_ready: Optional[torch.cuda.Event] = None,
         skip_compressor: bool = False,
         q_lora_quant=None,
+        attention_prep_streams: tuple[torch.cuda.Stream, ...] = (),
     ) -> None:
         if forward_batch.forward_mode.is_idle():
             return
@@ -851,7 +867,38 @@ class C4IndexerBackendMixin:
         if positions.shape[0] != num_queries:
             positions = positions[:num_queries]
 
+        # The append and host backup cover the full batch on every rank, even
+        # when only this rank's rows feed its query and weight projections.
+        compressor_input = x
+        shard = indexer_metadata.hisparse_shard
+        project_local = (
+            shard is not None
+            and indexer_metadata.decode_index is not None
+            and envs.SGLANG_DSV4_HISPARSE_DECODE_TP_SHARD_Q.get()
+            and q_lora_quant is None
+            and c4_indexer.supports_sharded_projections
+        )
+        if project_local:
+            rows = shard.rows
+            x, q_lora, positions = x[rows], q_lora[rows], positions[rows]
+
+        if (
+            logger.isEnabledFor(logging.DEBUG)
+            and self.hisparse_coordinator is not None
+            and forward_batch.forward_mode.is_decode()
+            and token_to_kv_pool.layer_mapping[c4_indexer.layer_id].compress_layer_id
+            == 0
+        ):
+            prepare = "multi_stream" if enable_multi_stream else "serial"
+            logger.debug(
+                "HiSparse C4 decode prepare=%s, index_projection_rows=%d, batch_rows=%d",
+                "dma_overlap" if attention_prep_streams else prepare,
+                x.size(0),
+                num_queries,
+            )
+
         if enable_multi_stream:
+            assert not attention_prep_streams
             q_indexer, weights = self._forward_prepare_multi_stream(
                 x=x,
                 q_lora=q_lora,
@@ -861,6 +908,7 @@ class C4IndexerBackendMixin:
                 alt_streams=alt_streams,
                 q_lora_ready=q_lora_ready,
                 skip_compressor=skip_compressor,
+                compressor_input=compressor_input,
             )
         else:
             assert q_lora_ready is None
@@ -872,11 +920,17 @@ class C4IndexerBackendMixin:
                 forward_batch=forward_batch,
                 skip_compressor=skip_compressor,
                 q_lora_quant=q_lora_quant,
+                compressor_input=compressor_input,
+                attention_prep_streams=attention_prep_streams,
             )
 
-        query_rows = (
-            q_indexer[0].shape[0] if c4_indexer.use_fp4_indexer else q_indexer.shape[0]
-        )
+        query_rows = num_queries
+        if not project_local:
+            query_rows = (
+                q_indexer[0].shape[0]
+                if c4_indexer.use_fp4_indexer
+                else q_indexer.shape[0]
+            )
         c4_sparse_page_indices = _match_indexer_rows(
             core_metadata.c4_sparse_page_indices, query_rows, value=-1
         )
@@ -906,6 +960,7 @@ class C4IndexerBackendMixin:
                 weights,
                 c4_sparse_page_indices,
                 raw_indices,
+                queries_are_local=project_local,
             )
         finally:
             if indexer_metadata.prefill_index is not None:
@@ -1061,6 +1116,8 @@ class C4IndexerBackendMixin:
         weights: torch.Tensor,
         c4_sparse_page_indices: torch.Tensor,
         raw_indices: Optional[torch.Tensor],
+        *,
+        queries_are_local: bool = False,
     ) -> None:
         indexer_metadata = self.forward_metadata.indexer_metadata
         mirror = indexer_metadata.prefill_index
@@ -1105,11 +1162,13 @@ class C4IndexerBackendMixin:
         local_rows = rows.stop - rows.start
         if local_rows < local.size(0):
             local[local_rows:].fill_(-1)
+        if not queries_are_local:
+            q_indexer, weights = q_indexer[rows], weights[rows]
         self._score_c4_rows(
             c4_indexer,
             forward_batch,
-            q_indexer[rows],
-            weights[rows],
+            q_indexer,
+            weights,
             c4_sparse_page_indices[rows],
             local[:local_rows],
             shard.local_metadata,
@@ -1499,6 +1558,22 @@ class C4Indexer(nn.Module):
 
         self.alt_streams = alt_streams
 
+    @property
+    def supports_sharded_projections(self) -> bool:
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        # Native CUDA FP8 projections quantize each input row independently.
+        # Adapter wrappers and other quantizers can use full-batch row metadata
+        # or a batch-wide activation scale.
+        return all(
+            type(linear) is ReplicatedLinear
+            and isinstance(
+                linear.quant_method, (Fp8LinearMethod, UnquantizedLinearMethod)
+            )
+            for linear in (self.wq_b, self.weights_proj)
+        )
+
     def compute_q(
         self,
         q_lora: torch.Tensor,
@@ -1541,10 +1616,13 @@ class C4Indexer(nn.Module):
         q_lora_ready: Optional[torch.cuda.Event] = None,
         skip_compressor: bool = False,
         q_lora_quant=None,
+        attention_prep_streams: tuple[torch.cuda.Stream, ...] = (),
     ) -> None:
         backend_kwargs = {}
         if q_lora_quant is not None:
             backend_kwargs["q_lora_quant"] = q_lora_quant
+        if attention_prep_streams:
+            backend_kwargs["attention_prep_streams"] = attention_prep_streams
         return attn_backend.forward_c4_indexer(
             x=x,
             q_lora=q_lora,
