@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <type_traits>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -53,7 +54,8 @@ template <bool FP4>
 at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
                         const at::Tensor &keys, const at::Tensor &scales,
                         const at::Tensor &pages, int64_t length,
-                        const at::Tensor &values, int num_threads) {
+                        const at::Tensor &values, int num_threads,
+                        const std::optional<at::Tensor> &out) {
   using Scale = std::conditional_t<FP4, uint8_t, float>;
   constexpr int groups = FP4 ? 4 : 8;
   for (const auto *t : {&query, &weights, &keys, &scales, &pages, &values})
@@ -90,8 +92,14 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
   const auto *q = query.const_data_ptr<float>();
   const auto *w = weights.const_data_ptr<float>();
   const auto heads = query.size(0);
-  auto logits = at::empty({length}, query.options());
-  auto *out = logits.data_ptr<float>();
+  if (out.has_value())
+    TORCH_CHECK(out->device().is_cpu() && out->scalar_type() == at::kFloat &&
+                    out->dim() == 1 && out->numel() == length &&
+                    out->is_contiguous(),
+                "C4 logits output must be a contiguous CPU float32 vector of "
+                "the scoring length");
+  auto logits = out.has_value() ? *out : at::empty({length}, query.options());
+  auto *scores = logits.data_ptr<float>();
   auto score = weighted_score;
 #ifdef SGLANG_INDEXER_AVX512
   if (__builtin_cpu_supports("avx512f"))
@@ -123,9 +131,9 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
           key[kTile * g + j] = lut[bytes[j]];
       }
     }
-    out[i] = score(q, key, w, heads);
+    scores[i] = score(q, key, w, heads);
     if constexpr (!FP4)
-      out[i] *= sf[0];
+      scores[i] *= sf[0];
   }
   return logits;
 }
@@ -136,6 +144,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   auto bind = [&](const char *name, auto fn) {
     m.def(name, fn, "query"_a, "weights"_a, "keys"_a, "scales"_a, "pages"_a,
           "length"_a, "values"_a, "num_threads"_a = 1,
+          "out"_a = pybind11::none(),
           pybind11::call_guard<pybind11::gil_scoped_release>());
   };
   bind("fp8_scores", &paged_scores<false>);

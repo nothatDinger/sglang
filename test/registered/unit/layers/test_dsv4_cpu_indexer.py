@@ -1,6 +1,7 @@
 import unittest
 from contextlib import nullcontext
 from functools import partial
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -12,6 +13,7 @@ from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.configs.model_config import supports_dsv4_indexer_offload
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+    CPUDecodeIndexer,
     IndexPrediction,
     _cpu_kernel,
     _CPUIndexQuery,
@@ -424,12 +426,12 @@ class TestC4CPUIndexer(unittest.TestCase):
         writer.synchronize.side_effect = publish_key
         native_score = _cpu_kernel().fp8_scores
 
-        def score(q, w, k, s, pages, length, values, num_threads):
+        def score(q, w, k, s, pages, length, values, num_threads, out=None):
             if not writer.synchronize.called:
                 visible = pages[: (length + 63) // 64].tolist()
                 self.assertNotIn(1, visible)
                 history_pages.append(visible)
-            return native_score(q, w, k, s, pages, length, values, num_threads)
+            return native_score(q, w, k, s, pages, length, values, num_threads, out)
 
         with patch(
             "sglang.srt.layers.attention.dsv4.cpu_indexer._cpu_kernel",
@@ -447,6 +449,78 @@ class TestC4CPUIndexer(unittest.TestCase):
         writer.synchronize.assert_called_once()
         pending.query_ready.synchronize.assert_called_once()
         self.assertEqual(result[:, 0].tolist(), [67, 66, 11, 3, -1])
+
+    def test_prediction_observes_target_writes_between_rows(self):
+        indexer = CPUDecodeIndexer(64)
+        table = torch.tensor([[1, 2], [3, 4], [0, 0]], dtype=torch.int32)
+        indexer.prepare(table, torch.tensor([65, 65, 0]), torch.tensor([128, 256]))
+        buffer = torch.zeros(5, 64 * 132, dtype=torch.uint8)
+        buffer[:, 64 * 128 :].view(torch.float32).fill_(1)
+        keys = buffer[:, : 64 * 128].view(FP8_DTYPE).view(5, 64, 128)
+        keys[1, 0, 0] = keys[3, 0, 0] = 4
+        pool = SimpleNamespace(get_host_index_k_buffers=lambda _: (buffer, None))
+        q = torch.ones(3, 1, 128).to(FP8_DTYPE)
+        weights = torch.ones(3, 1)
+        batch = SimpleNamespace(req_pool_indices=torch.arange(3))
+        opts = dict(fp8_dtype=FP8_DTYPE, preshuffle=False, weight_scale=1)
+        out = torch.empty(3, 1, dtype=torch.int32)
+        device_out = SimpleNamespace(device=torch.device("cuda"), copy_=out.copy_)
+        native_score = _cpu_kernel().fp8_scores
+
+        def write_keys():
+            keys[2, 0, 0] = keys[4, 0, 0] = 12
+
+        for ready in (False, True):
+            keys[2, 0, 0] = keys[4, 0, 0] = 0
+            started, resume = Event(), Event()
+            self.addCleanup(resume.set)
+            lengths = []
+            writer = Mock()
+            writer.query.return_value = ready
+            writer.synchronize.side_effect = write_keys
+            stream = Mock()
+            stream.record_event.return_value = writer
+
+            def score(*args, **kwargs):
+                lengths.append(args[5])
+                if len(lengths) == 1:
+                    started.set()
+                    self.assertTrue(resume.wait(30))
+                return native_score(*args, **kwargs)
+
+            with (
+                self.subTest(ready=ready),
+                patch(
+                    "sglang.srt.layers.attention.dsv4.cpu_indexer._cpu_kernel",
+                    return_value=SimpleNamespace(fp8_scores=score),
+                ),
+            ):
+                indexer.predict(batch, 1, q, weights, pool, out.shape, **opts)
+                prediction = IndexPrediction.take(batch, 1)
+                self.assertTrue(started.wait(30))
+                if ready:
+                    write_keys()
+                wait_history = prediction.history.result
+
+                def join():
+                    # The target has submitted its writer. Let the worker
+                    # finish the first prefix and pick how to score row 1.
+                    resume.set()
+                    return wait_history(timeout=30)
+
+                with (
+                    patch.object(prediction.history, "result", side_effect=join),
+                    patch.object(
+                        torch,
+                        "get_device_module",
+                        return_value=SimpleNamespace(current_stream=lambda _: stream),
+                    ),
+                ):
+                    indexer._write_local_topk(device_out, prediction=prediction, **opts)
+                stream.record_event.assert_called_once()
+                self.assertEqual(lengths, [64, 65, 1] if ready else [64, 64, 1, 1])
+                self.assertEqual(writer.synchronize.call_count, int(not ready))
+                self.assertEqual(out[:, 0].tolist(), [64, 64, -1])
 
     def test_offloaded_pool_uses_host_storage_for_every_cache_view(self):
         def allocate(shape, dtype, device):
@@ -770,6 +844,18 @@ class TestC4CPUIndexer(unittest.TestCase):
         backend.forward_indexer_compressor = lambda layer_id, **_: (
             pool.set_index_k_scale_buffer(layer_id, locations, keys, scales)
         )
+        indexers = [
+            SimpleNamespace(
+                use_fp4_indexer=False, layer_id=i, weight_scale=1, compressor=object()
+            )
+            for i in range(2)
+        ]
+        target = SimpleNamespace(
+            layer_id=1,
+            indexer=indexers[1],
+            predict_index_query=lambda x, positions: (q.to(FP8_DTYPE), weights.clone()),
+        )
+        indexers[0].next_index_attention = lambda: target
 
         def step():
             backend.forward_metadata = SimpleNamespace(
@@ -784,13 +870,9 @@ class TestC4CPUIndexer(unittest.TestCase):
                     cpu_write_locs=locations,
                 ),
             )
-            for layer in range(2):
-                indexer = SimpleNamespace(
-                    use_fp4_indexer=False,
-                    layer_id=layer,
-                    weight_scale=1,
-                    compressor=object(),
-                )
+            # Both the same-layer and predicted writer events must belong to
+            # the current replay, including replays after empty capture rows.
+            for indexer in indexers:
                 backend.forward_c4_indexer(q, q, indexer, batch)
 
         with patch(

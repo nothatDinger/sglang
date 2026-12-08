@@ -83,8 +83,8 @@ class IndexPrediction:
     fp8_dtype: torch.dtype
     preshuffle: bool
     weight_scale: float
-    history: Future[Callable[[torch.Event | None], torch.Tensor]] | None = None
-    has_rows: bool = False
+    query: _CPUIndexQuery | None = None
+    history: Future[Callable[[], torch.Tensor]] | None = None
 
     @staticmethod
     def take(batch, layer_id: int) -> IndexPrediction | None:
@@ -234,7 +234,7 @@ class CPUDecodeIndexer:
         if prediction is None:
             self.row_slice, self.pending = rows, pending
             return
-        prediction.has_rows = bool(pending.rows)
+        prediction.query = pending
         prediction.history = _index_worker(weights.device).submit(
             pending.score_history,
             self.page_table[rows],
@@ -318,11 +318,11 @@ class CPUDecodeIndexer:
     ) -> None:
         if prediction is None:
             pending, self.pending = self.pending, None
-            has_rows = bool(pending.rows)
         else:
-            has_rows = prediction.has_rows
+            pending, prediction.query = prediction.query, None
+            assert pending is not None
         writes_done = None
-        if has_rows and out.device.type != "cpu":
+        if pending.rows and out.device.type != "cpu":
             # Recorded on every replay, immediately after the compressor segment
             # was launched. Recording does not block the CPU on the writer.
             writes_done = (
@@ -330,15 +330,17 @@ class CPUDecodeIndexer:
                 .current_stream(out.device)
                 .record_event()
             )
+        # Publish this replay's writer before joining the scoring worker. It
+        # can now score a full row as soon as the actual key writes are visible.
+        pending.publish_writes(writes_done)
         if prediction is None:
-            indices = pending.topk(
+            finish = pending.score_history(
                 self.page_table[self.row_slice],
                 page_size=self.page_size,
                 fp8_dtype=fp8_dtype,
                 preshuffle=preshuffle,
                 weight_scale=weight_scale,
                 stable_lengths=self.stable_lengths[self.row_slice],
-                writes_done=writes_done,
                 num_threads=self.num_threads,
                 num_init_tokens=self.num_init_tokens,
                 num_local_tokens=self.num_local_tokens,
@@ -347,7 +349,7 @@ class CPUDecodeIndexer:
             history, prediction.history = prediction.history, None
             assert history is not None
             finish = history.result()
-            indices = finish(writes_done)
+        indices = finish()
         # The next GPU segment consumes this buffer at its captured address.
         with forward_nvtx_range("c4_index.submit_indices"):
             out.copy_(indices, non_blocking=True)
@@ -424,6 +426,8 @@ class _CPUIndexQuery:
             for row, length in enumerate(self.lengths)
             if length > out_shape[1]
         ]
+        self._writes_done: torch.Event | None = None
+        self._writes_submitted = False
         self.query_ready = None
         if not self.rows:
             return
@@ -450,14 +454,21 @@ class _CPUIndexQuery:
             self.weights = _copy_to_host(weights, copy_stream)
             self.query_ready = copy_stream.record_event()
 
-    def topk(self, page_table, *, stable_lengths, writes_done=None, **kwargs):
-        finish = self.score_history(
-            page_table,
-            stable_lengths=stable_lengths if writes_done is not None else self.lengths,
-            writes_done=writes_done,
-            **kwargs,
+    def publish_writes(self, event: torch.Event | None) -> None:
+        # A synchronous CPU writer needs no event. Before publication, even
+        # an absent event must leave the writable pages off limits.
+        self._writes_done = event
+        self._writes_submitted = True
+
+    def _writes_ready(self) -> bool:
+        return self._writes_submitted and (
+            self._writes_done is None or self._writes_done.query()
         )
-        return finish(writes_done)
+
+    def topk(self, page_table, *, writes_done=None, **kwargs):
+        self.publish_writes(writes_done)
+        finish = self.score_history(page_table, **kwargs)
+        return finish()
 
     @torch.no_grad()
     def score_history(
@@ -469,11 +480,10 @@ class _CPUIndexQuery:
         preshuffle: bool,
         weight_scale: float,
         stable_lengths: list[int],
-        writes_done: torch.Event | None = None,
         num_threads: int = 1,
         num_init_tokens: int = 0,
         num_local_tokens: int = 0,
-    ) -> Callable[[torch.Event | None], torch.Tensor]:
+    ) -> Callable[[], torch.Tensor]:
         """Score ready pages and return the continuation for the real key writer."""
         result = torch.full(
             self.out_shape,
@@ -487,7 +497,7 @@ class _CPUIndexQuery:
             if length <= topk:
                 torch.arange(length, device="cpu", out=result[row, :length])
         if not self.rows:
-            return lambda event: result
+            return lambda: result
         if self.query_ready is not None:
             with forward_nvtx_range("c4_index.wait_query"):
                 self.query_ready.synchronize()
@@ -507,7 +517,7 @@ class _CPUIndexQuery:
 
         detailed = detailed_annotations_enabled()
 
-        def score_range(row, start, end):
+        def score_range(row, start, end, out=None):
             # A partial range always starts on a page boundary.
             pages = page_table[row, start // page_size :]
             q_row, w_row = query[row], weights[row]
@@ -515,7 +525,7 @@ class _CPUIndexQuery:
             name = f"c4_index.score slots={length}" if detailed else "c4_index.score"
             with forward_nvtx_range(name):
                 return score(
-                    q_row, w_row, keys, scales, pages, length, values, num_threads
+                    q_row, w_row, keys, scales, pages, length, values, num_threads, out
                 )
 
         def select(row, logits):
@@ -529,26 +539,39 @@ class _CPUIndexQuery:
         # Preserve logical order for the single final TopK, including score ties.
         # Only keep partial logits for rows encountered while the writer is busy.
         deferred = []
+        writes_ready = False
         for row, length in self.rows:
-            prefix = (
-                length
-                if writes_done is not None and writes_done.query()
-                else stable_lengths[row]
-            )
-            if prefix == length:
+            prefix = stable_lengths[row]
+            if prefix < length and not writes_ready:
+                writes_ready = self._writes_ready()
+            if prefix == length or writes_ready:
                 select(row, score_range(row, 0, length))
             else:
-                history = score_range(row, 0, prefix) if prefix else None
-                deferred.append((row, prefix, length, history))
+                logits = None
+                if prefix:
+                    # Reserve the last page for the usual append. A shared
+                    # busy page can instead leave a much larger unseen suffix.
+                    logits = query.new_empty(min(length, prefix + page_size))
+                    score_range(row, 0, prefix, logits[:prefix])
+                deferred.append((row, prefix, length, logits))
 
         @torch.no_grad()
-        def finish(writer):
-            if deferred and writer is not None:
+        def finish():
+            if deferred and not writes_ready and not self._writes_ready():
+                assert self._writes_done is not None
                 with forward_nvtx_range("c4_index.wait_key_writes"):
-                    writer.synchronize()
-            for row, prefix, length, history in deferred:
-                suffix = score_range(row, prefix, length)
-                select(row, suffix if history is None else torch.cat((history, suffix)))
+                    self._writes_done.synchronize()
+            # Release each row's buffer after selection, including rows that
+            # need to grow past the single reserved page.
+            while deferred:
+                row, prefix, length, logits = deferred.pop()
+                if logits is None:
+                    logits = score_range(row, 0, length)
+                else:
+                    if logits.numel() < length:
+                        logits.resize_(length)
+                    score_range(row, prefix, length, logits[prefix:])
+                select(row, logits)
             return result
 
         return finish
