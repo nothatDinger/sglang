@@ -2216,6 +2216,9 @@ class Envs:
     SGLANG_GLM_INDEX_OFFLOAD = EnvBool(None)
     # Predict the next indexed layer's decode TopK from this layer's attention input.
     SGLANG_INDEX_LAYER_AHEAD = EnvBool(False)
+    # Diagnostic control for predicted queries. All three modes stage the same Q
+    # early. Only the thread and start time of its CPU history scoring change.
+    SGLANG_DEBUG_INDEX_AHEAD_SCORING = EnvStr("early_worker")
     # OpenMP threads per rank for HiSparse C4 decode scoring. Zero divides the
     # available CPU budget among this node's model workers.
     SGLANG_DSV4_CPU_INDEXER_THREADS = EnvInt(0)

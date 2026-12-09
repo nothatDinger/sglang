@@ -1,7 +1,7 @@
 import unittest
 from contextlib import nullcontext
 from functools import partial
-from threading import Event
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -139,7 +139,8 @@ class TestC4CPUIndexer(unittest.TestCase):
         self.assertIsNone(IndexPrediction.take(batch, 2))
         # Waiting here proves the worker can finish scoring history before
         # the target layer even enqueues its compressor.
-        batch.index_prediction.history.result(timeout=60)
+        if meta.cpu_indexer.ahead_scoring == "early_worker":
+            batch.index_prediction.history.result(timeout=60)
         backend.forward_c4_indexer(target_x, q, target.indexer, batch)
         self.assertEqual(set(raw[0].tolist()), {3, 64})
         self.assertEqual(backend._forward_prepare_normal.call_count, 1)
@@ -451,7 +452,8 @@ class TestC4CPUIndexer(unittest.TestCase):
         self.assertEqual(result[:, 0].tolist(), [67, 66, 11, 3, -1])
 
     def test_prediction_observes_target_writes_between_rows(self):
-        indexer = CPUDecodeIndexer(64)
+        with envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override("early_worker"):
+            indexer = CPUDecodeIndexer(64)
         table = torch.tensor([[1, 2], [3, 4], [0, 0]], dtype=torch.int32)
         indexer.prepare(table, torch.tensor([65, 65, 0]), torch.tensor([128, 256]))
         buffer = torch.zeros(5, 64 * 132, dtype=torch.uint8)
@@ -491,6 +493,14 @@ class TestC4CPUIndexer(unittest.TestCase):
             with (
                 self.subTest(ready=ready),
                 patch(
+                    "sglang.srt.layers.attention.dsv4.cpu_indexer.detailed_annotations_enabled",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.srt.layers.attention.dsv4.cpu_indexer.forward_nvtx_range",
+                    side_effect=lambda _: nullcontext(),
+                ) as spans,
+                patch(
                     "sglang.srt.layers.attention.dsv4.cpu_indexer._cpu_kernel",
                     return_value=SimpleNamespace(fp8_scores=score),
                 ),
@@ -518,9 +528,56 @@ class TestC4CPUIndexer(unittest.TestCase):
                 ):
                     indexer._write_local_topk(device_out, prediction=prediction, **opts)
                 stream.record_event.assert_called_once()
+                spans.assert_any_call(
+                    f"c4_index.finish layer=1 deferred={1 if ready else 2}"
+                )
+                self.assertEqual(
+                    call("c4_index.wait_key_writes") in spans.call_args_list, not ready
+                )
                 self.assertEqual(lengths, [64, 65, 1] if ready else [64, 64, 1, 1])
                 self.assertEqual(writer.synchronize.call_count, int(not ready))
                 self.assertEqual(out[:, 0].tolist(), [64, 64, -1])
+
+    def test_predicted_query_scoring_controls(self):
+        q = torch.ones(1, 1, 128).to(FP8_DTYPE)
+        weights = torch.ones(1, 1)
+        buf = torch.zeros(3, 64 * 132, dtype=torch.uint8)
+        buf[:, 64 * 128 :].view(torch.float32).fill_(1)
+        keys = buf[:, : 64 * 128].view(FP8_DTYPE).view(3, 64, 128)
+        keys[1, 3, 0] = 4
+        pool = SimpleNamespace(get_host_index_k_buffers=lambda _: (buf, None))
+        batch = SimpleNamespace(req_pool_indices=torch.tensor([0]))
+        out = torch.empty(1, 1, dtype=torch.int32)
+        opts = dict(fp8_dtype=FP8_DTYPE, preshuffle=False, weight_scale=1)
+        score = _CPUIndexQuery.score_history
+        for mode in ("early_worker", "target_worker", "target_main"):
+            threads = []
+
+            def record_thread(*args, **kwargs):
+                threads.append(get_ident())
+                return score(*args, **kwargs)
+
+            with (
+                self.subTest(mode=mode),
+                envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override(mode),
+                patch.object(_CPUIndexQuery, "score_history", record_thread),
+            ):
+                idx = CPUDecodeIndexer(64)
+                idx.prepare(
+                    torch.tensor([[1, 2]]), torch.tensor([65]), torch.tensor([128])
+                )
+                keys[2, 0, 0] = 0
+                idx.predict(batch, 4, q, weights, pool, out.shape, **opts)
+                pred = IndexPrediction.take(batch, 4)
+                if mode == "early_worker":
+                    pred.history.result(timeout=30)
+                else:
+                    self.assertEqual(threads, [])
+                keys[2, 0, 0] = 12
+                idx.write_topk(out, prediction=pred, **opts)
+                self.assertEqual(len(threads), 1)
+                self.assertEqual(threads[0] == get_ident(), mode == "target_main")
+                self.assertEqual(out.item(), 64)
 
     def test_offloaded_pool_uses_host_storage_for_every_cache_view(self):
         def allocate(shape, dtype, device):
@@ -675,9 +732,13 @@ class TestC4CPUIndexer(unittest.TestCase):
         self.assertEqual(use_stream.call_args_list, [call(kv), call(compressor)])
 
     def test_cpu_topk_uses_live_inputs_on_each_replay(self):
-        for layer_ahead in (False, True):
-            with self.subTest(layer_ahead=layer_ahead):
-                self._check_live_inputs_on_replay(layer_ahead)
+        self._check_live_inputs_on_replay(False)
+        for mode in ("early_worker", "target_worker", "target_main"):
+            with (
+                self.subTest(mode=mode),
+                envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.override(mode),
+            ):
+                self._check_live_inputs_on_replay(True)
 
     def _check_live_inputs_on_replay(self, layer_ahead):
         table = torch.full((2, 2), -1, dtype=torch.int32)

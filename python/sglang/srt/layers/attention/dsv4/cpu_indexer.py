@@ -85,6 +85,7 @@ class IndexPrediction:
     weight_scale: float
     query: _CPUIndexQuery | None = None
     history: Future[Callable[[], torch.Tensor]] | None = None
+    score_at_target: Callable[[], Callable[[], torch.Tensor]] | None = None
 
     @staticmethod
     def take(batch, layer_id: int) -> IndexPrediction | None:
@@ -150,6 +151,12 @@ class CPUDecodeIndexer:
         self.num_init_tokens = num_init_tokens
         self.num_local_tokens = num_local_tokens
         self.page_size = page_size
+        self.ahead_scoring = envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get()
+        if self.ahead_scoring not in ("early_worker", "target_worker", "target_main"):
+            raise ValueError(
+                "SGLANG_DEBUG_INDEX_AHEAD_SCORING expects early_worker, "
+                "target_worker, or target_main"
+            )
         self.row_shard = None
         local_ranks = 1
         if torch.distributed.is_initialized():
@@ -230,12 +237,13 @@ class CPUDecodeIndexer:
             pool.get_host_index_k_buffers(layer_id),
             self.lengths[rows.start : min(num_reqs, rows.stop)],
             out_shape,
+            layer_id=prediction.layer_id if prediction is not None else layer_id,
         )
         if prediction is None:
             self.row_slice, self.pending = rows, pending
             return
         prediction.query = pending
-        prediction.history = _index_worker(weights.device).submit(
+        score = partial(
             pending.score_history,
             self.page_table[rows],
             page_size=self.page_size,
@@ -247,6 +255,11 @@ class CPUDecodeIndexer:
             num_init_tokens=self.num_init_tokens,
             num_local_tokens=self.num_local_tokens,
         )
+        if self.ahead_scoring == "early_worker":
+            prediction.history = _index_worker(weights.device).submit(score)
+        else:
+            # Bind page metadata to this replay just as for an early submission.
+            prediction.score_at_target = score
 
     def predict(
         self,
@@ -346,9 +359,21 @@ class CPUDecodeIndexer:
                 num_local_tokens=self.num_local_tokens,
             )
         else:
+            score, prediction.score_at_target = prediction.score_at_target, None
             history, prediction.history = prediction.history, None
-            assert history is not None
-            finish = history.result()
+            if score is not None and self.ahead_scoring == "target_worker":
+                history = _index_worker(out.device).submit(score)
+            if history is None:
+                assert score is not None and self.ahead_scoring == "target_main"
+                finish = score()
+            else:
+                name = (
+                    f"c4_index.join_history layer={prediction.layer_id}"
+                    if NVTX_FORWARD_ENABLED or detailed_annotations_enabled()
+                    else "c4_index.join_history"
+                )
+                with forward_nvtx_range(name):
+                    finish = history.result()
         indices = finish()
         # The next GPU segment consumes this buffer at its captured address.
         with forward_nvtx_range("c4_index.submit_indices"):
@@ -416,7 +441,10 @@ class _CPUIndexQuery:
         host_buffers: tuple[torch.Tensor, torch.Tensor | None],
         lengths: list[int],
         out_shape: tuple[int, int],
+        *,
+        layer_id: int | None = None,
     ):
+        self.layer_id = layer_id
         self.host_buffers = host_buffers
         self.out_shape = out_shape
         self.pin_memory = weights.device.type != "cpu"
@@ -471,6 +499,7 @@ class _CPUIndexQuery:
         return finish()
 
     @torch.no_grad()
+    @profile_method("c4_index.score_history", nvtx_enabled=NVTX_FORWARD_ENABLED)
     def score_history(
         self,
         page_table: torch.Tensor,
@@ -557,21 +586,27 @@ class _CPUIndexQuery:
 
         @torch.no_grad()
         def finish():
-            if deferred and not writes_ready and not self._writes_ready():
-                assert self._writes_done is not None
-                with forward_nvtx_range("c4_index.wait_key_writes"):
-                    self._writes_done.synchronize()
-            # Release each row's buffer after selection, including rows that
-            # need to grow past the single reserved page.
-            while deferred:
-                row, prefix, length, logits = deferred.pop()
-                if logits is None:
-                    logits = score_range(row, 0, length)
-                else:
-                    if logits.numel() < length:
-                        logits.resize_(length)
-                    score_range(row, prefix, length, logits[prefix:])
-                select(row, logits)
+            name = (
+                f"c4_index.finish layer={self.layer_id} deferred={len(deferred)}"
+                if detailed or NVTX_FORWARD_ENABLED
+                else "c4_index.finish"
+            )
+            with forward_nvtx_range(name):
+                if deferred and not writes_ready and not self._writes_ready():
+                    assert self._writes_done is not None
+                    with forward_nvtx_range("c4_index.wait_key_writes"):
+                        self._writes_done.synchronize()
+                # Release each row's buffer after selection, including rows that
+                # need to grow past the single reserved page.
+                while deferred:
+                    row, prefix, length, logits = deferred.pop()
+                    if logits is None:
+                        logits = score_range(row, 0, length)
+                    else:
+                        if logits.numel() < length:
+                            logits.resize_(length)
+                        score_range(row, prefix, length, logits[prefix:])
+                    select(row, logits)
             return result
 
         return finish
