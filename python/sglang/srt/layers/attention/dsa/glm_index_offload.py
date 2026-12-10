@@ -179,6 +179,7 @@ class GLMIndexKeyCache(IndexKeyCache):
                 self.pool.index_page_size,
                 num_init_tokens=getattr(indexer, "num_init_tokens", 0),
                 num_local_tokens=getattr(indexer, "num_local_tokens", 0),
+                default_ahead_scoring="early_worker",
             )
             state = fb._glm_decode_index = (slot, scorer)
         first_slot, scorer = state

@@ -66,7 +66,7 @@ With attention tensor parallelism and `attn_cp_size=1`, each rank scores a share
 
 During eager FP8 prefill on NVIDIA GPUs with attention TP and `attn_cp_size=1`, each GPU scores a share of the query tokens in eligible chunks of at least 512 rows. Each GPU reads its local device copy of the keys. The ranks exchange the selected logical positions and map them through their own attention page tables. For example, a 4096-token chunk from one prompt gives each of eight attention TP ranks 512 queries to score. To compare input throughput with replicated scoring, set `SGLANG_DSV4_HISPARSE_PREFILL_TP_SHARD=0` and use the same `--chunked-prefill-size` for both runs.
 
-The CPU extension builds on first use with a C++ compiler, OpenMP and Ninja. It uses AVX-512F when the host supports it. By default it divides the CPU budget from the process affinity and cgroup v2 quota among the local model workers. Set `SGLANG_DSV4_CPU_INDEXER_THREADS` to a positive integer to choose the maximum scoring threads per rank, for example when each rank already has a dedicated CPU set.
+The CPU extension builds on first use with a C++ compiler, OpenMP and Ninja. It uses AVX-512F when the host supports it. By default it divides the CPU budget from the process affinity and cgroup v2 quota among the local model workers. For DeepSeek V4 layer-ahead decoding on Linux, it counts distinct physical cores in the affinity mask when the kernel exposes SMT topology. For example, four local ranks sharing 44 physical cores with two SMT threads per core get up to 11 scoring threads each. Set `SGLANG_DSV4_CPU_INDEXER_THREADS` to a positive integer to choose the maximum scoring threads per rank, for example when each rank already has a dedicated CPU set.
 
 To track progress, start the server with `SGLANG_LOG_FORWARD_ITERS=1`. The periodic decode log includes the forward iteration and generation throughput. The `#full token` and `#gpu token` fields report cache pool occupancy.
 
@@ -80,9 +80,9 @@ Set `SGLANG_GLM_INDEX_OFFLOAD=0` before startup for a GPU-resident baseline. The
 
 ### Layer-ahead decode indexing
 
-With index offload on DeepSeek-V4-Flash or GLM-5.3, set `SGLANG_INDEX_LAYER_AHEAD=1` to enable approximate decode indexing. Each indexed layer uses its normalized attention input and the next indexed layer's projection weights to start scoring that layer's host index on a CPU worker. On DeepSeek V4 the predictor advances from CSA to CSA, skipping intervening HCA layers. The first indexed layer of each pipeline stage uses its own query.
+With index offload on DeepSeek-V4-Flash or GLM-5.3, set `SGLANG_INDEX_LAYER_AHEAD=1` to enable approximate decode indexing. Each indexed layer uses its normalized attention input and the next indexed layer's projection weights to prepare that layer's query and start its transfer to the CPU. On DeepSeek V4 the predictor advances from CSA to CSA, skipping intervening HCA layers. The target CSA's host thread runs the OpenMP scorer after submitting its key writes. The first indexed layer of each pipeline stage uses its own query.
 
-On GLM, prediction follows the model's IndexShare schedule. For example, if layers 0, 3 and 5 compute fresh TopK indices, layer 3 projects layer 0's normalized attention input and layer 5 projects layer 3's. Shared layers 1 and 2 reuse layer 0's selected indices, and shared layer 4 reuses layer 3's.
+On GLM, a background CPU worker starts scoring the predicted query. Prediction follows the model's IndexShare schedule. For example, if layers 0, 3 and 5 compute fresh TopK indices, layer 3 projects layer 0's normalized attention input and layer 5 projects layer 3's. Shared layers 1 and 2 reuse layer 0's selected indices, and shared layer 4 reuses layer 3's.
 
 Each target layer writes its index keys from its actual input, scores any pages that may have changed and completes TopK before attention consumes the indices. Predictions can change the selected positions and generated output. The default is `0`.
 

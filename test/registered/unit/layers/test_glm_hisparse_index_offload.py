@@ -529,6 +529,8 @@ def test_decode_entrypoint_with_live_key_updates(
                 )
                 assert selected == expected + [-1] * (len(selected) - len(expected))
 
+    if envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() == "auto":
+        assert fb._glm_decode_index[1].ahead_scoring == "early_worker"
     layers[0].self_attn.q_a_proj.assert_not_called()
     for source, target in ((0, 3), (3, 5), (5, 6)):
         calls = layers[target].self_attn.q_a_proj.call_args_list

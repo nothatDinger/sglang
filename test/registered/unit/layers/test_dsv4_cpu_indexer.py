@@ -1,6 +1,8 @@
 import unittest
 from contextlib import nullcontext
 from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -18,6 +20,8 @@ from sglang.srt.layers.attention.dsv4.cpu_indexer import (
     _cpu_kernel,
     _CPUIndexQuery,
     _dequantize_query,
+    _physical_core_count,
+    _scoring_threads,
     _value_table,
     cpu_index_topk,
     link_index_prediction_layers,
@@ -48,6 +52,22 @@ register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 
 class TestC4CPUIndexer(unittest.TestCase):
+    def test_automatic_budget_counts_only_allowed_physical_cores(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for cpu in range(88):
+                node = root / f"cpu{cpu}/topology"
+                node.mkdir(parents=True)
+                core = cpu % 44
+                (node / "thread_siblings_list").write_text(f"{core},{core + 44}\n")
+            cpus = set(range(88))
+            cores = _physical_core_count(cpus, root)
+            self.assertEqual(cores, 44)
+            self.assertEqual(_scoring_threads(0, cores, 4, 4), 11)
+            self.assertEqual(_scoring_threads(22, cores, 4, 4), 22)
+            self.assertEqual(_physical_core_count({0, 44, 45}, root), 2)
+            self.assertEqual(_physical_core_count({0, 44, 45}, root / "absent"), 3)
+
     def test_predict_next_csa_skips_hca_and_scores_live_target_keys(self):
         from sglang.srt.models.deepseek_v4 import MQALayer
 
@@ -550,7 +570,7 @@ class TestC4CPUIndexer(unittest.TestCase):
         out = torch.empty(1, 1, dtype=torch.int32)
         opts = dict(fp8_dtype=FP8_DTYPE, preshuffle=False, weight_scale=1)
         score = _CPUIndexQuery.score_history
-        for mode in ("early_worker", "target_worker", "target_main"):
+        for mode in ("auto", "early_worker", "target_worker", "target_main"):
             threads = []
 
             def record_thread(*args, **kwargs):
@@ -563,6 +583,8 @@ class TestC4CPUIndexer(unittest.TestCase):
                 patch.object(_CPUIndexQuery, "score_history", record_thread),
             ):
                 idx = CPUDecodeIndexer(64)
+                expected = "target_main" if mode == "auto" else mode
+                self.assertEqual(idx.ahead_scoring, expected)
                 idx.prepare(
                     torch.tensor([[1, 2]]), torch.tensor([65]), torch.tensor([128])
                 )
@@ -576,7 +598,7 @@ class TestC4CPUIndexer(unittest.TestCase):
                 keys[2, 0, 0] = 12
                 idx.write_topk(out, prediction=pred, **opts)
                 self.assertEqual(len(threads), 1)
-                self.assertEqual(threads[0] == get_ident(), mode == "target_main")
+                self.assertEqual(threads[0] == get_ident(), expected == "target_main")
                 self.assertEqual(out.item(), 64)
 
     def test_offloaded_pool_uses_host_storage_for_every_cache_view(self):

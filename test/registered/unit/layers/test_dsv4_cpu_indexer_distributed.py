@@ -281,11 +281,14 @@ def _run_rank(rank, rendezvous, backend):
             with (
                 patch(
                     "sglang.srt.layers.attention.dsv4.cpu_indexer._available_cpus",
-                    return_value=8,
+                    side_effect=lambda *, physical_cores: 4 if physical_cores else 8,
                 ),
                 envs.SGLANG_DSV4_CPU_INDEXER_THREADS.override(0),
             ):
-                assert CPUDecodeIndexer(64).num_threads == 4
+                with envs.SGLANG_INDEX_LAYER_AHEAD.override(False):
+                    assert CPUDecodeIndexer(64).num_threads == 4
+                with envs.SGLANG_INDEX_LAYER_AHEAD.override(True):
+                    assert CPUDecodeIndexer(64).num_threads == 2
             with envs.SGLANG_DSV4_CPU_INDEXER_THREADS.override(2):
                 indexer = CPUDecodeIndexer(64)
             assert indexer.num_threads == 2

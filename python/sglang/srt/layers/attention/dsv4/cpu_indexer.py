@@ -96,13 +96,33 @@ class IndexPrediction:
         return None
 
 
+def _physical_core_count(affinity: set[int], cpu_root: Path) -> int:
+    # SMT siblings have the same list even if only one sibling is in this cpuset.
+    try:
+        siblings = {
+            (cpu_root / f"cpu{cpu}" / "topology/thread_siblings_list")
+            .read_text()
+            .strip()
+            for cpu in affinity
+        }
+        if siblings and "" not in siblings:
+            return len(siblings)
+    except OSError:
+        pass
+    return len(affinity)
+
+
 @cache
-def _available_cpus() -> int:
-    cpus = (
-        len(os.sched_getaffinity(0))
-        if hasattr(os, "sched_getaffinity")
-        else (os.cpu_count() or 1)
-    )
+def _available_cpus(*, physical_cores: bool = False) -> int:
+    if hasattr(os, "sched_getaffinity"):
+        affinity = os.sched_getaffinity(0)
+        cpus = (
+            _physical_core_count(affinity, Path("/sys/devices/system/cpu"))
+            if physical_cores
+            else len(affinity)
+        )
+    else:
+        cpus = os.cpu_count() or 1
     # A container's CFS quota can be smaller than its affinity mask. Also
     # account for parent limits when the worker runs in a nested cgroup v2.
     root = Path("/sys/fs/cgroup")
@@ -146,15 +166,22 @@ class CPUDecodeIndexer:
     """Stage a replicated index query against the decode step's host page table."""
 
     def __init__(
-        self, page_size: int, *, num_init_tokens: int = 0, num_local_tokens: int = 0
+        self,
+        page_size: int,
+        *,
+        num_init_tokens: int = 0,
+        num_local_tokens: int = 0,
+        default_ahead_scoring: str = "target_main",
     ):
         self.num_init_tokens = num_init_tokens
         self.num_local_tokens = num_local_tokens
         self.page_size = page_size
         self.ahead_scoring = envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get()
+        if self.ahead_scoring == "auto":
+            self.ahead_scoring = default_ahead_scoring
         if self.ahead_scoring not in ("early_worker", "target_worker", "target_main"):
             raise ValueError(
-                "SGLANG_DEBUG_INDEX_AHEAD_SCORING expects early_worker, "
+                "SGLANG_DEBUG_INDEX_AHEAD_SCORING expects auto, early_worker, "
                 "target_worker, or target_main"
             )
         self.row_shard = None
@@ -171,9 +198,16 @@ class CPUDecodeIndexer:
                     world=parallel.attn_tp_size,
                     row_align=1,
                 )
+        configured = envs.SGLANG_DSV4_CPU_INDEXER_THREADS.get()
+        # Use the same budget across diagnostic schedules for a given model.
+        physical_cores = (
+            configured == 0
+            and default_ahead_scoring == "target_main"
+            and envs.SGLANG_INDEX_LAYER_AHEAD.get()
+        )
         self.num_threads = _scoring_threads(
-            envs.SGLANG_DSV4_CPU_INDEXER_THREADS.get(),
-            _available_cpus(),
+            configured,
+            _available_cpus(physical_cores=physical_cores),
             local_ranks,
             self.row_shard.world if self.row_shard else 1,
         )
