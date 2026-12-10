@@ -3,6 +3,7 @@
 #include <torch/csrc/utils/pybind.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <type_traits>
@@ -44,9 +45,43 @@ weighted_score_avx512(const float *query, const float *key,
                             _mm512_load_ps(key + i + 16), odd);
     }
     float dot = _mm512_reduce_add_ps(_mm512_add_ps(even, odd));
-    score += weights[h] * std::max(dot, 0.0f);
+    score = std::fma(weights[h], std::max(dot, 0.0f), score);
   }
   return score;
+}
+
+// Each SIMD lane scores one key. Reuse the transposed keys for every head
+// and keep the same FMA chains and reduction order as weighted_score_avx512.
+__attribute__((target("avx512f"))) void
+weighted_tile_avx512(const float *query, const float (&keys)[kTile][kHeadDim],
+                     const float *weights, int64_t heads, float *scores) {
+  alignas(64) float transposed[kHeadDim][kTile];
+  for (int d = 0; d < kHeadDim; ++d)
+    for (int token = 0; token < kTile; ++token)
+      transposed[d][token] = keys[token][d];
+
+  __m512 total = _mm512_setzero_ps();
+  for (int64_t h = 0; h < heads; ++h) {
+    const float *q = query + h * kHeadDim;
+    __m512 partial[kTile];
+    for (int lane = 0; lane < kTile; ++lane) {
+      __m512 even = _mm512_setzero_ps();
+      __m512 odd = _mm512_setzero_ps();
+      for (int d = lane; d < kHeadDim; d += 2 * kTile) {
+        even = _mm512_fmadd_ps(_mm512_set1_ps(q[d]),
+                               _mm512_load_ps(transposed[d]), even);
+        odd = _mm512_fmadd_ps(_mm512_set1_ps(q[d + kTile]),
+                              _mm512_load_ps(transposed[d + kTile]), odd);
+      }
+      partial[lane] = _mm512_add_ps(even, odd);
+    }
+    for (int half = kTile / 2; half > 0; half /= 2)
+      for (int lane = 0; lane < half; ++lane)
+        partial[lane] = _mm512_add_ps(partial[lane + half], partial[lane]);
+    const __m512 relu = _mm512_max_ps(_mm512_setzero_ps(), partial[0]);
+    total = _mm512_fmadd_ps(_mm512_set1_ps(weights[h]), relu, total);
+  }
+  _mm512_storeu_ps(scores, total);
 }
 #endif
 
@@ -101,17 +136,16 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
   auto logits = out.has_value() ? *out : at::empty({length}, query.options());
   auto *scores = logits.data_ptr<float>();
   auto score = weighted_score;
+  int stride = 1;
 #ifdef SGLANG_INDEXER_AVX512
-  if (__builtin_cpu_supports("avx512f"))
+  if (__builtin_cpu_supports("avx512f")) {
     score = weighted_score_avx512;
+    // The transpose pays off when many heads reuse each full tile.
+    if (heads >= 32)
+      stride = kTile;
+  }
 #endif
-  // GPU model workers set ATen intra-op parallelism to one. Give only this
-  // kernel its own team and leave the process-wide thread setting in place.
-  const int workers = std::min<int64_t>(
-      num_threads, std::max<int64_t>(1, (length + 255) / 256));
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-  for (int64_t i = 0; i < length; ++i) {
-    alignas(64) float key[kHeadDim];
+  auto decode = [&](int64_t i, float *key) {
     const int page = table[i / page_size];
     const int slot = i % page_size;
     const auto row = k[page][slot / kTile][slot % kTile];
@@ -131,9 +165,38 @@ at::Tensor paged_scores(const at::Tensor &query, const at::Tensor &weights,
           key[kTile * g + j] = lut[bytes[j]];
       }
     }
-    scores[i] = score(q, key, w, heads);
     if constexpr (!FP4)
-      scores[i] *= sf[0];
+      return sf[0];
+    else
+      return 1.0f;
+  };
+
+  // GPU model workers set ATen intra-op parallelism to one. Give only this
+  // kernel its own team and leave the process-wide thread setting in place.
+  const int workers = std::min<int64_t>(
+      num_threads, std::max<int64_t>(1, (length + 255) / 256));
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+  for (int64_t start = 0; start < length; start += stride) {
+#ifdef SGLANG_INDEXER_AVX512
+    if (stride == kTile && length - start >= kTile) {
+      alignas(64) float tile[kTile][kHeadDim];
+      float factors[kTile];
+      for (int t = 0; t < kTile; ++t)
+        factors[t] = decode(start + t, tile[t]);
+      weighted_tile_avx512(q, tile, w, heads, scores + start);
+      if constexpr (!FP4)
+        for (int t = 0; t < kTile; ++t)
+          scores[start + t] *= factors[t];
+      continue;
+    }
+#endif
+    alignas(64) float key[kHeadDim];
+    for (int64_t i = start; i < std::min(start + stride, length); ++i) {
+      const float factor = decode(i, key);
+      scores[i] = score(q, key, w, heads);
+      if constexpr (!FP4)
+        scores[i] *= factor;
+    }
   }
   return logits;
 }

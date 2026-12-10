@@ -320,6 +320,68 @@ class TestC4CPUIndexer(unittest.TestCase):
                         )
                     self.assertTrue(result[-1].eq(-1).all())
 
+    def test_tiled_scores_match_single_keys_bit_for_bit(self):
+        torch.manual_seed(109)
+        q = torch.randn(64, 128)
+        weights = torch.randn(64)
+        pages = torch.tensor([2, 0], dtype=torch.int32)
+        for fp4 in (False, True):
+            with self.subTest(fp4=fp4):
+                if fp4:
+                    keys = torch.randint(256, (3, 4, 16, 4, 16), dtype=torch.uint8)
+                    scales = torch.randint(122, 132, (3, 4, 16, 4), dtype=torch.uint8)
+                    score, values = _cpu_kernel().fp4_scores, _value_table(None)
+                else:
+                    keys = torch.randn(3, 4, 16, 8, 16).to(FP8_DTYPE).view(torch.uint8)
+                    scales = torch.rand(3, 4, 16, 1)
+                    score, values = _cpu_kernel().fp8_scores, _value_table(FP8_DTYPE)
+
+                # Give each physical key its own page. A length of one uses the
+                # single-key implementation even on an AVX-512 host.
+                single_keys = keys.flatten(0, 2)[:, None, None].expand(
+                    -1, 1, 16, -1, -1
+                )
+                single_scales = scales.flatten(0, 2)[:, None, None].expand(
+                    -1, 1, 16, -1
+                )
+                slots = (
+                    pages[:, None] * 64 + torch.arange(64, dtype=torch.int32)
+                ).flatten()
+                reference = torch.cat(
+                    [
+                        score(
+                            q,
+                            weights,
+                            single_keys,
+                            single_scales,
+                            slots[i : i + 1],
+                            1,
+                            values,
+                        )
+                        for i in range(83)
+                    ]
+                )
+                for length in (0, 15, 16, 17, 64, 83):
+                    storage = torch.full((length + 2,), -torch.inf)
+                    score(
+                        q,
+                        weights,
+                        keys,
+                        scales,
+                        pages,
+                        length,
+                        values,
+                        2,
+                        storage[1:-1],
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            storage[1:-1].view(torch.int32),
+                            reference[:length].view(torch.int32),
+                        )
+                    )
+                    self.assertTrue(storage[[0, -1]].isneginf().all())
+
     def test_fp4_packed_and_split_layouts(self):
         torch.manual_seed(83)
         heads = 32
