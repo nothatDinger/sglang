@@ -15,6 +15,25 @@ def _is_pd_prefill() -> bool:
     )
 
 
+def c4_prefetch_mode() -> str:
+    """Keep existing opt-in behavior, but never install P2 outside PD decode."""
+    if not envs.SGLANG_DSV4_C4_KV_PREFETCH.get() or _is_pd_prefill():
+        return "off"
+    mode = envs.SGLANG_DSV4_C4_PREFETCH_MODE.get()
+    if mode == "legacy":
+        return mode
+    if not (
+        get_context().is_config_namespace_published("disagg")
+        and get_disagg().disaggregation_mode == "decode"
+    ):
+        return "off"
+    if mode not in ("oneshot", "delta"):
+        raise ValueError(
+            "SGLANG_DSV4_C4_PREFETCH_MODE expects legacy, oneshot or delta"
+        )
+    return mode
+
+
 def index_numa_nodes() -> str | None:
     nodes = envs.SGLANG_DSV4_CPU_INDEXER_NUMA_NODES.get()
     return None if nodes and _is_pd_prefill() else nodes

@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.dsv4.cpu_numa import (
 from sglang.srt.layers.attention.dsv4.decode_config import (
     C4DecodeOptions,
     c4_decode_options,
+    c4_prefetch_mode,
     c4_timing_dir,
 )
 from sglang.srt.layers.attention.dsv4.row_shard import RowShard
@@ -56,6 +57,7 @@ from sglang.srt.utils.nvtx_utils import (
 if TYPE_CHECKING:
     from types import ModuleType
 
+    from sglang.kernels.ops.kvcache.c4_delta import C4DeltaPlan
     from sglang.srt.layers.attention.dsa.glm_index_offload import GLMIndexKeyCache
     from sglang.srt.layers.attention.dsv4.indexer import IndexerQuery
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -119,6 +121,14 @@ class IndexPrediction:
     # A local projection still consumes a global raw-index buffer and performs
     # the usual TP gather. The D2H and tail merge operands are already sliced.
     global_rows: int | None = None
+
+    deferred_prefetch: Callable[[], torch.Event | None] | None = None
+    kv_delta: C4DeltaPlan | None = None
+
+    def prefetch_after_hca(self, layer_id: int) -> None:
+        if self.layer_id == layer_id + 1 and self.deferred_prefetch is not None:
+            launch, self.deferred_prefetch = self.deferred_prefetch, None
+            self.kv_prefetch_done = launch()
 
     @staticmethod
     def take(batch, layer_id: int) -> IndexPrediction | None:
@@ -868,7 +878,15 @@ class CPUDecodeIndexer:
         assert ws is not None and prediction.mailbox_slot is not None
         slot = prediction.mailbox_slot
         layer = self._in_graph_pool.layer_mapping[prediction.layer_id]
-        prediction.kv_prefetch_done = coordinator.prefetch_c4_history(
+        mode = getattr(coordinator, "c4_prefetch_mode", "legacy")
+        delta = None
+        if mode == "delta":
+            stats = ws.delta_stats_dev
+            delta = coordinator.c4_delta_plan(
+                self.row_slice, ws.step_ctrl_dev, None if stats is None else stats[slot]
+            )
+        launch = partial(
+            coordinator.prefetch_c4_history,
             req_pool_indices=batch.req_pool_indices,
             compressed_seq_lens=lengths,
             layer_id=layer.compress_layer_id,
@@ -879,7 +897,15 @@ class CPUDecodeIndexer:
             dirty_meta=ws.dirty_meta_dev,
             slot_idx=slot,
             q_ready=prediction.d2h_done,
+            delta=delta,
         )
+        if mode in ("oneshot", "delta"):
+            # Capture the HCA fork once, with no Python callback on replay.
+            # No matching HCA (or an empty shard) means a normal full swap.
+            prediction.deferred_prefetch = launch
+            prediction.kv_delta = delta
+        else:
+            prediction.kv_prefetch_done = launch()
 
     def write_topk_in_graph(
         self,
@@ -949,12 +975,18 @@ class CPUDecodeIndexer:
             ws.mark_stage(slot_idx, C4Stage.GATHER, end=True)
         # Join this layer only, after the final IDs are known. The side
         # stream may already be working on a different layer's LRU and KV.
-        if prediction.kv_prefetch_done is not None:
+        if prediction.kv_prefetch_done is None:
+            prediction.kv_delta = None
+        else:
             ws.mark_stage(slot_idx, C4Stage.PREFETCH_JOIN)
             main_stream.wait_event(prediction.kv_prefetch_done)
             ws.mark_stage(slot_idx, C4Stage.PREFETCH_JOIN, end=True)
             prediction.kv_prefetch_done = None
-        if is_last_csa and get_breakable_capture_recorder() is None:
+        if (
+            is_last_csa
+            and prediction.kv_delta is None
+            and get_breakable_capture_recorder() is None
+        ):
             ws.record_step_done(main_stream)
 
     @eager_on_graph
@@ -1115,6 +1147,15 @@ class CPUDecodeIndexer:
             slot = prediction.mailbox_slot if prediction is not None else -1
             if slot is not None:
                 ws.mark_stage(slot, C4Stage.SWAP, end=end)
+                # The last delta commit can still write sampled mailbox stats.
+                if (
+                    end
+                    and prediction is not None
+                    and prediction.kv_delta is not None
+                    and slot == ws.num_layers - 1
+                    and get_breakable_capture_recorder() is None
+                ):
+                    ws.record_step_done(get_current_stream(ws.device))
 
     def mark_gpu_first_done(self) -> None:
         # Sampling is configured before graph capture. Keep the marker
@@ -1682,6 +1723,11 @@ class _C4MailboxWorkspace:
         self.mailbox_sync_host, self.mailbox_sync_dev = alloc_mapped_host_buffer(
             (self.num_layers, 16), torch.int64, device
         )
+        self.delta_stats_host = self.delta_stats_dev = None
+        if self.time_stages and c4_prefetch_mode() == "delta":
+            self.delta_stats_host, self.delta_stats_dev = alloc_mapped_host_buffer(
+                (self.num_layers, local_rows, 4), torch.int32, device
+            )
         self.dirty_meta_host, self.dirty_meta_dev = alloc_mapped_host_buffer(
             (local_rows, 4 + 2 * max_dirty), torch.int32, device
         )
@@ -1844,7 +1890,9 @@ class _C4MailboxWorkspace:
 
         step_seq = int(self.worker.allocate_step_seq())
         if sample_active:
-            self.mailbox_sync_host[:, 12] = 0
+            self.mailbox_sync_host[:, 12:] = 0
+            if self.delta_stats_host is not None:
+                self.delta_stats_host.zero_()
             self.step_ctrl_host[4:].zero_()
         self.step_ctrl_host[0] = step_seq
         self.step_ctrl_host[1] = 1 if sample_active else 0
@@ -2032,6 +2080,21 @@ class _C4MailboxWorkspace:
             entry = dict(host_stats[p], projection_rows=self.projection_rows[p])
             if timers:
                 entry.update(stage_intervals(timers, p))
+                entry.update(
+                    prefetch_probe=int(sync_row[13] > 0),
+                    prefetch_ready=int(sync_row[13] == 2),
+                    prefetch_candidates=int(sync_row[14]),
+                    prefetch_eligible=int(sync_row[15]),
+                )
+                if self.delta_stats_host is not None:
+                    kind, staged, used, residual = self.delta_stats_host[p].unbind(1)
+                    entry.update(
+                        delta_rows=int((kind > 0).sum()),
+                        delta_tail=int((kind == 2).sum()),
+                        delta_staged=int(staged.sum()),
+                        delta_used=int(used.sum()),
+                        delta_residual=int(residual.sum()),
+                    )
                 entry["q_to_consumer_ms"] = (
                     (wait_enter_ns - q_end_ns) * 1e-6
                     if has_rows and 0 < q_end_ns <= wait_enter_ns

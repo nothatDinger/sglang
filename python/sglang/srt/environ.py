@@ -2227,6 +2227,8 @@ class Envs:
     SGLANG_DSV4_C4_COMPACT_TAIL = EnvBool(False)
     SGLANG_DSV4_C4_FIRST_CSA_GPU = EnvBool(False)
     SGLANG_DSV4_C4_KV_PREFETCH = EnvBool(False)
+    # P2 modes are opt-in on a dedicated PD decode worker only.
+    SGLANG_DSV4_C4_PREFETCH_MODE = EnvStr("legacy")
     # Independent ScoutIndex decode experiments. Capture again when changing.
     SGLANG_DSV4_C4_LOCAL_PREDICTION = EnvBool(False)
     SGLANG_DSV4_C4_MODEL_TIMING = EnvBool(False)

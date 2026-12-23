@@ -3951,6 +3951,13 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
             if timers is not None:
                 timers.mark(self.layer_id, ModelMark.AFTER_ATTENTION)
             hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        if (
+            self.self_attn.compress_ratio == 128
+            and forward_batch.forward_mode.is_decode()
+        ):
+            prediction = getattr(forward_batch, "index_prediction", None)
+            if prediction is not None:
+                prediction.prefetch_after_hca(self.layer_id)
         hidden_states = self.ffn_boundary.prepare(
             hidden_states, forward_batch, read_context=call
         )

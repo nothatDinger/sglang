@@ -1167,6 +1167,7 @@ class C4IndexerBackendMixin:
                         compressed_seq_lens=indexer_metadata.compressed_seq_lens,
                         top_k_result=raw_indices,
                         layer_id=compress_layer_id,
+                        delta=prediction.kv_delta if prediction is not None else None,
                     )
                 )
                 if trace_swap:

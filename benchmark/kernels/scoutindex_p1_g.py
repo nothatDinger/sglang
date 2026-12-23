@@ -83,6 +83,7 @@ def d_env(a, folder):
         "SGLANG_DSV4_C4_INDEX_GRAPH_MODE": "in_graph",
         "SGLANG_DSV4_C4_FIRST_CSA_GPU": "1",
         "SGLANG_DSV4_C4_KV_PREFETCH": str(a.kv_prefetch),
+        "SGLANG_DSV4_C4_PREFETCH_MODE": a.prefetch_mode,
         "SGLANG_DSV4_CPU_INDEXER_SHORT_LUT": str(int("short_lut" in flags)),
         "SGLANG_DSV4_CPU_INDEXER_PIPELINE": str(int("pipelined" in flags)),
         "SGLANG_DSV4_CPU_INDEXER_FUSED_QUERY": str(int("fused_query" in flags)),
@@ -104,10 +105,28 @@ def d_env(a, folder):
     return env
 
 
+def allocation():
+    """Keep gpuq's physical mask and rank order. Never infer or renumber IDs."""
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    ids = mask.split(",")
+    numeric = all(re.fullmatch(r"0|[1-9][0-9]*", x) for x in ids)
+    uuids = all(
+        re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", x)
+        for x in ids
+    )
+    if (
+        not (numeric or uuids)
+        or len(ids) != 4
+        or len(set(mask.lower().split(","))) != 4
+    ):
+        raise ValueError("Expected four distinct GPUs in gpuq's CUDA_VISIBLE_DEVICES")
+    return mask
+
+
 def servers(a):
     port = int(os.getenv("FAKE_PORT", "30011"))
     url = f"http://{HOST}:{port}"
-    env = {"CUDA_VISIBLE_DEVICES": os.getenv("D_GPUS", "4,5,6,7")}
+    env = {"CUDA_VISIBLE_DEVICES": allocation()}
     args = [
         PY,
         "-m",
@@ -139,6 +158,8 @@ def servers(a):
         "--max-running-requests",
         str(a.cap),
     ]
+    if a.fixed_rids:
+        args += ["--random-seed", "11000"]
     env.update(d_env(a, a.out / "d-trace"))
     config = dict(
         pool_mode="shared",
@@ -203,6 +224,9 @@ def client(a, url, j, root):
         "--output-file",
         str(root / "bench.jsonl"),
     ]
+    if a.fixed_rids:
+        wrapper = Path(__file__).resolve().with_name("scoutindex_p2_g.py")
+        cmd = [PY, str(wrapper), "_client", *cmd[3:]]
     return cmd + ["--fake-prefill"]
 
 
@@ -232,6 +256,8 @@ def make_plan(a):
         variant=a.variant,
         model_timing=a.model_timing,
         kv_prefetch=a.kv_prefetch,
+        prefetch_mode=a.prefetch_mode if a.kv_prefetch else "off",
+        probe_rid="47504731-seed-row-v1" if a.fixed_rids else None,
         threads=a.threads,
         node_map=a.node_map,
         every=a.every,
@@ -252,9 +278,8 @@ def make_plan(a):
 def preflight(services):
     ports = set()
     for spec in services:
-        ids = spec["env"]["CUDA_VISIBLE_DEVICES"].split(",")
-        if len(set(ids)) != 4 or len(ids) != 4 or any(not s.isdigit() for s in ids):
-            raise ValueError("D_GPUS needs four distinct numeric IDs")
+        if spec["env"]["CUDA_VISIBLE_DEVICES"] != allocation():
+            raise ValueError("GPU allocation changed before launch")
         port = spec["port"]
         if not 0 < port < 65536 or port in ports:
             raise ValueError(f"Invalid or duplicate port {port}")
@@ -628,6 +653,23 @@ def check_layers(analyzer, root, plan, bs):
         summary[flag + "_pct"] = round(
             100 * statistics.mean(bool(layer.get(flag)) for _, layer in scored), 2
         )
+    mode = plan.get("prefetch_mode")
+    if mode in ("oneshot", "delta") and not all(
+        layer.get("prefetch_probe") for _, layer in scored
+    ):
+        raise ValueError("Missing P2 HCA probes in CPU-scored layers")
+    for key in (
+        "prefetch_probe",
+        "prefetch_ready",
+        "prefetch_candidates",
+        "prefetch_eligible",
+        "delta_rows",
+        "delta_tail",
+        "delta_staged",
+        "delta_used",
+        "delta_residual",
+    ):
+        summary[key] = sum(layer.get(key, 0) for _, layer in scored)
     for k in values[0]:
         seq = [v[k] for v in values]
         summary[k + "_p50"] = round(statistics.median(seq), 5)
@@ -637,6 +679,7 @@ def check_layers(analyzer, root, plan, bs):
 
 def report(folder):
     plan = read(folder / "plan.json")
+    plan.setdefault("prefetch_mode", "legacy" if plan["kv_prefetch"] else "off")
     if plan["stage"] != "G" or plan.get("variant") not in VARIANTS:
         raise ValueError("Expected a P1 Stage G plan")
     analyzer = None
@@ -656,6 +699,7 @@ def report(folder):
                 "variant",
                 "model_timing",
                 "kv_prefetch",
+                "prefetch_mode",
                 "cap",
                 "trace",
                 "common",
@@ -697,6 +741,7 @@ def report(folder):
                 "variant",
                 "model_timing",
                 "kv_prefetch",
+                "prefetch_mode",
                 "cap",
                 "trace",
                 "common",
@@ -723,7 +768,7 @@ def report(folder):
         table.append(entry)
     write_csv(folder / "groups.csv", table)
     lines = [
-        f"{plan['stage']} {plan['variant']}  model_timing={plan['model_timing']}  prefetch={plan['kv_prefetch']}  trace={plan['trace']}  cap={plan['cap']}  common={plan['common']}  repeats={plan['repeat']}"
+        f"{plan['stage']} {plan['variant']}  model_timing={plan['model_timing']}  prefetch={plan['prefetch_mode']}  trace={plan['trace']}  cap={plan['cap']}  common={plan['common']}  repeats={plan['repeat']}"
     ]
     for kind, ol in dict.fromkeys((r["kind"], r["ol"]) for r in table):
         part = [r for r in table if (r["kind"], r["ol"]) == (kind, ol)]
@@ -828,6 +873,12 @@ def options():
     s.add_argument("--variant", choices=VARIANTS, required=True)
     s.add_argument("--kv-prefetch", type=int, choices=[0, 1], default=1)
     s.add_argument(
+        "--prefetch-mode", choices=["legacy", "oneshot", "delta"], default="legacy"
+    )
+    s.add_argument(
+        "--fixed-rids", action="store_true", help="Use Stage G BS=288 paired IDs"
+    )
+    s.add_argument(
         "--model-timing", action="store_true", help="extra GPU markers, diagnostic only"
     )
     s.add_argument(
@@ -853,6 +904,8 @@ def options():
         return a
     if not a.model:
         p.error("Set MODEL_PATH or --model")
+    if a.fixed_rids and (a.bs != [288] or a.ol != [512]):
+        p.error("--fixed-rids requires --bs 288 --ol 512")
     if a.model_timing and a.trace != "layers":
         p.error("--model-timing requires --trace layers")
     if (

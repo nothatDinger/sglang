@@ -46,6 +46,7 @@ inline constexpr int kStepCtrlQwords = 8;
 //   [8] = topk_ready_seq, [9] = wait_enter_globaltimer_ns,
 //   [10] = wait_exit_globaltimer_ns, [11] = merge_done_globaltimer_ns,
 //   [12] = cta_done_counter
+//   [13..15] = probe (1 skipped, 2 ready), real shard rows, eligible rows
 inline constexpr int kMailboxSyncQwords = 16;
 inline constexpr int kQReadyIdx = 0;
 inline constexpr int kQBeginTimerIdx = 1;

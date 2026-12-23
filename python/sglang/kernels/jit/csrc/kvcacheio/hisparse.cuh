@@ -342,6 +342,13 @@ __device__ __forceinline__ int32_t resolve_selected_token(const int32_t* top_k, 
   }
 }
 
+// The normal swap has no speculative state. Only the dedicated DSV4
+// instantiations in c4_delta.cuh supply a plan.
+struct NoC4Delta {
+  static constexpr bool prepare = false;
+  static constexpr bool commit = false;
+};
+
 // Each block processes one request
 // req_pool_indices and seq_lens can each be int32_t or int64_t
 // Layout: [HOT_BUFFER_SIZE slots for LRU] + [page_size slots for newest token]
@@ -372,7 +379,8 @@ template <
     bool PassThroughDeviceLocs,
     bool LateBoundHostBase,
     typename SeqLensT,
-    typename ReqPoolIndicesT>
+    typename ReqPoolIndicesT,
+    typename Delta = NoC4Delta>
 __global__ void load_cache_to_device_buffer_kernel(
     const int32_t* __restrict__ top_k,
     int32_t* __restrict__ device_buffer_tokens,
@@ -405,7 +413,8 @@ __global__ void load_cache_to_device_buffer_kernel(
     int64_t* __restrict__ miss_src_out,
     int32_t* __restrict__ miss_dst_out,
     int32_t* __restrict__ miss_count_out,
-    int64_t plan_stride) {
+    int64_t plan_stride,
+    Delta delta) {
   static_assert(!IsDsv4Layout || IsMLA, "DSv4 page-padded layout is K-only (MLA).");
   static_assert(SPARSE_BLOCK_SIZE > 0, "SPARSE_BLOCK_SIZE must be positive.");
   // Cache residency and LRU replacement remain token-granular even when the
@@ -425,8 +434,10 @@ __global__ void load_cache_to_device_buffer_kernel(
   // CUDA graph pads the batch to a captured size. Keep padded output rows
   // invalid without a separate fill kernel.
   if (bid >= num_real_reqs[0]) {
-    for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
-      req_top_k_device_locs[i] = -1;
+    if constexpr (!Delta::prepare) {
+      for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
+        req_top_k_device_locs[i] = -1;
+      }
     }
     return;
   }
@@ -447,6 +458,19 @@ __global__ void load_cache_to_device_buffer_kernel(
   const int64_t* req_host_cache_locs = host_cache_locs + rid * host_stride;
   int16_t* req_lru_slots = lru_slots + rid * lru_slot_stride_0;
   const int32_t* req_device_locs = PassThroughDeviceLocs ? device_locs + rid * device_locs_stride : nullptr;
+
+  if constexpr (Delta::prepare) {
+    // Each reusable column needs a hit/miss/newest code. Any hole or
+    // unsupported history must invalidate the entire row for this replay.
+    bool invalid = seq_len <= HOT_BUFFER_SIZE;
+    for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
+      invalid |= req_top_k[i] < 0 || req_top_k[i] >= seq_len;
+    }
+    if (__syncthreads_or(invalid)) {
+      if (tid == 0) delta.invalidate(bid);
+      return;
+    }
+  }
 
   // Fast path: short sequences have all tokens in the device buffer in order.
   if (!PassThroughDeviceLocs && seq_len <= HOT_BUFFER_SIZE) {
@@ -496,6 +520,26 @@ __global__ void load_cache_to_device_buffer_kernel(
   // Open-addressing hash table: top-k token_id -> top-k index (values)
   int16_t* s_hash_vals = s_lru_slots_out + HOT_BUFFER_SIZE;
 
+  if constexpr (Delta::commit) {
+    // A skipped shard or failed validation falls through to the unmodified
+    // full swap. No speculative write has touched the live cache.
+    if (delta.try_commit(
+            bid,
+            rid,
+            seq_len,
+            req_top_k,
+            req_device_buffer_tokens,
+            req_device_buffer_locs,
+            req_host_cache_locs,
+            req_lru_slots,
+            req_top_k_device_locs,
+            host_base,
+            device_buffer_k,
+            s_top_k_tokens)) {
+      return;
+    }
+  }
+
   // Initialize shared memory: counters, hash table, prefix-sum offsets.
   if (tid == 0) {
     s_total_hits = 0;
@@ -536,6 +580,7 @@ __global__ void load_cache_to_device_buffer_kernel(
       // it as a hit. newest_slot is at the first position of the extra page, excluded from LRU tracking.
       s_top_k_tokens[i] = TOKEN_HIT;
       req_top_k_device_locs[i] = req_device_buffer_locs[newest_slot];
+      if constexpr (Delta::prepare) delta.newest(bid, i);
     } else {
       int slot = hash_slot(token_idx, HASH_SIZE);
       while (true) {
@@ -626,6 +671,7 @@ __global__ void load_cache_to_device_buffer_kernel(
     if (is_hit) {
       int hit_offset = s_chunk_offset[chunk_idx] + local_hit_offset;
       s_lru_slots_out[hit_offset] = buf_slot;
+      if constexpr (Delta::prepare) delta.hit(bid, my_found_top_k_idx, hit_offset, slot_idx - hit_offset);
     }
     // Evictables grow backward from HOT_BUFFER_SIZE - 1
     if (is_evictable) {
@@ -694,7 +740,11 @@ __global__ void load_cache_to_device_buffer_kernel(
       // holds (hits are skipped), so compacted writes never overrun pending reads.
       s_top_k_tokens[miss_offset] = my_token;
       req_top_k_device_locs[my_token_idx] = req_device_buffer_locs[evict_slot];
-      req_device_buffer_tokens[evict_slot] = my_token;
+      if constexpr (Delta::prepare) {
+        delta.miss(bid, my_token_idx, miss_offset);
+      } else {
+        req_device_buffer_tokens[evict_slot] = my_token;
+      }
       // Record the plan where the eviction is decided so it cannot disagree
       // with the copy phase; locs are layer-independent (lockstep buffers).
       if constexpr (RecordMissPlan) {
@@ -710,6 +760,19 @@ __global__ void load_cache_to_device_buffer_kernel(
     if (tid == 0) {
       miss_count_out[bid] = total_misses;
     }
+  }
+  if constexpr (Delta::prepare) {
+    delta.stage(
+        bid,
+        rid,
+        seq_len,
+        s_lru_slots_out,
+        HOT_BUFFER_SIZE - s_total_hits,
+        s_top_k_tokens,
+        total_misses,
+        req_host_cache_locs,
+        host_base);
+    return;
   }
   // Write back LRU order: evictables at front (LRU), hits at back (MRU).
   {
@@ -874,7 +937,8 @@ void load_cache_to_device_buffer(
         miss_src_ptr,
         miss_dst_ptr,
         miss_count_ptr,
-        plan_stride);
+        plan_stride,
+        NoC4Delta{});
   };
 
   const auto seq_dtype = seq_lens.dtype();

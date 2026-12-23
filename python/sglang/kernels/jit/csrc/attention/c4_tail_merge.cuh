@@ -217,12 +217,18 @@ __global__ void c4_record_step_timer_kernel(uint64_t* step_ctrl, int32_t field_i
   }
 }
 
-// One CTA on the prefetch stream, independent of the consumer's wait
-// counters and timestamps. Short-circuits immediately before spinning when
-// no local row exceeds the hot device buffer capacity.
+// Only clean rows can warm live KV directly in P2. The scratch-only
+// delta plan can additionally handle one dirty newest token.
+SGL_DEVICE bool c4_can_prefetch(const int32_t* m, int hot_size, bool clean_only) {
+  using namespace device::c4_mailbox;
+  const int dirty = ld_cv_i32(m + 1);
+  return ld_cv_i32(m) > hot_size && (dirty == 0 || (!clean_only && dirty == 1 && ld_cv_i32(m + 2) == 1));
+}
+
+// One CTA, independent of the consumer's wait counters and timestamps.
 __global__ void c4_stage_prefetch_kernel(
     const uint64_t* step_ctrl,
-    const uint64_t* sync,
+    uint64_t* sync,
     const int32_t* hist_indices,
     const int32_t* dirty_meta,
     int64_t dirty_stride,
@@ -232,31 +238,45 @@ __global__ void c4_stage_prefetch_kernel(
     int32_t row_start,
     int32_t rows,
     int32_t topk,
-    int32_t hot_size) {
+    int32_t hot_size,
+    bool one_shot,
+    bool clean_only) {
   using namespace device::c4_mailbox;
-  __shared__ int32_t count;
+  __shared__ int32_t count, eligible_rows;
+  __shared__ bool sample;
   if (threadIdx.x == 0) {
     int32_t c = min(rows, max(0, num_real[0] - row_start));
     if (!ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kHasScoredRowsIdx])) c = 0;
-    int32_t any_eligible = 0;
-    for (int32_t r = 0; r < c; ++r) {
-      const int32_t* m = dirty_meta + r * dirty_stride;
-      if (ld_cv_i32(m) > hot_size && (ld_cv_i32(m + 1) == 0 || ld_cv_i32(m + 2) == 1)) {
-        any_eligible = 1;
-        break;
+    const auto seq = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kStepSeqIdx]);
+    sample = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kSampleActiveIdx]) != 0;
+    const int candidates = c;
+    if (one_shot) {
+      // Do not touch the host history or wait for a late worker. Tail
+      // merge still performs the mandatory acquire on the main stream.
+      if (c && (ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) != seq ||
+                ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kAbortFlagIdx]))) {
+        c = 0;
+      }
+    } else {
+      // Preserve the old polling experiment behind its explicit mode.
+      int r = 0;
+      while (r < c && !c4_can_prefetch(dirty_meta + r * dirty_stride, hot_size, false))
+        ++r;
+      if (r == c) c = 0;
+      while (c && ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) < seq) {
+        if (ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kAbortFlagIdx])) {
+          c = 0;
+          break;
+        }
+        nanosleep_short();
       }
     }
-    if (!any_eligible) c = 0;
-    const auto seq = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kStepSeqIdx]);
-    while (c && ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) < seq) {
-      if (ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kAbortFlagIdx])) {
-        c = 0;
-        break;
-      }
-      nanosleep_short();
+    if (sample) {
+      sync[13] = c ? 2 : 1;
+      sync[14] = candidates;
     }
     count = c;
-    local_count[0] = c;
+    eligible_rows = 0;
   }
   __syncthreads();
   // Read each mapped header once per row. Leave shared/interior writes
@@ -268,7 +288,8 @@ __global__ void c4_stage_prefetch_kernel(
     const auto* meta = dirty_meta + row * dirty_stride;
     int eligible = 0;
     if (lane == 0) {
-      eligible = ld_cv_i32(meta) > hot_size && (ld_cv_i32(meta + 1) == 0 || ld_cv_i32(meta + 2) == 1);
+      eligible = c4_can_prefetch(meta, hot_size, clean_only);
+      if (eligible) atomicAdd(&eligible_rows, 1);
     }
     eligible = __shfl_sync(0xffffffffu, eligible, 0);
     const int64_t row_off = static_cast<int64_t>(row) * topk;
@@ -285,6 +306,12 @@ __global__ void c4_stage_prefetch_kernel(
         out[row_off + col] = eligible ? ld_cv_i32(hist_indices + row_off + col) : -1;
       }
     }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    // Keep offsets stable for mixed shards and always overwrite stale counts.
+    local_count[0] = eligible_rows ? count : 0;
+    if (sample) sync[15] = eligible_rows;
   }
 }
 
@@ -635,7 +662,9 @@ struct C4MailboxOps {
       const tvm::ffi::TensorView out,
       int32_t slot_idx,
       int32_t row_start,
-      int32_t hot_size) {
+      int32_t hot_size,
+      bool one_shot,
+      bool clean_only) {
     using namespace host;
     auto R = SymbolicSize{"rows"};
     auto K = SymbolicSize{"topk"};
@@ -658,7 +687,7 @@ struct C4MailboxOps {
     LaunchKernel(1, 256, device.unwrap())(
         c4_stage_prefetch_kernel,
         static_cast<const uint64_t*>(step_ctrl.data_ptr()),
-        static_cast<const uint64_t*>(mailbox_sync.data_ptr()) + slot_idx * mailbox_sync.stride(0),
+        static_cast<uint64_t*>(mailbox_sync.data_ptr()) + slot_idx * mailbox_sync.stride(0),
         static_cast<const int32_t*>(hist_indices.data_ptr()),
         static_cast<const int32_t*>(dirty_meta.data_ptr()),
         dirty_meta.stride(0),
@@ -668,7 +697,9 @@ struct C4MailboxOps {
         row_start,
         static_cast<int32_t>(R.unwrap()),
         static_cast<int32_t>(K.unwrap()),
-        hot_size);
+        hot_size,
+        one_shot,
+        clean_only);
   }
 
   static void

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import weakref
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -70,6 +71,7 @@ from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.kvcache.c4_delta import C4DeltaPlan
     from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
@@ -771,10 +773,12 @@ class HiSparseCoordinator:
             max_num_req_slots=max_num_req_slots,
         )
 
+        from sglang.srt.layers.attention.dsv4.decode_config import c4_prefetch_mode
+
         self.c4_prefetch_stream = None
+        self.c4_prefetch_mode = c4_prefetch_mode() if self.is_dsv4_hisparse else "off"
         if (
-            self.is_dsv4_hisparse
-            and envs.SGLANG_DSV4_C4_KV_PREFETCH.get()
+            self.c4_prefetch_mode != "off"
             and is_cuda()
             and not _is_hip
             and not self.skip_io
@@ -784,12 +788,19 @@ class HiSparseCoordinator:
             and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
             and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
         ):
-            # Only this stream uses these buffers, reused in submission order.
-            # Never alias the current layer's Top-K or attention slot table.
+            # Keep speculative IDs/slots separate from live attention. In
+            # delta mode the HCA fork and CSA join serialize scratch reuse.
+            logger.info("HiSparse C4 KV prefetch mode=%s", self.c4_prefetch_mode)
             self.c4_prefetch_stream = device_module.Stream(device=device)
             self._c4_prefetch_ids = torch.empty_like(self.raw_indices_buffer)
             self._c4_prefetch_locs = torch.empty_like(self.raw_indices_buffer)
             self._c4_prefetch_count = torch.empty_like(self.num_real_reqs)
+            if self.c4_prefetch_mode == "delta":
+                from sglang.kernels.ops.kvcache.c4_delta import C4DeltaWorkspace
+
+                self._c4_delta = C4DeltaWorkspace.allocate(
+                    max_num_req_slots, self.top_k, self.device_buffer_size, device
+                )
 
     def _init_shared_index_prefetch(
         self,
@@ -1442,6 +1453,7 @@ class HiSparseCoordinator:
         record_plan: bool = False,
         *,
         prefetch: bool = False,
+        delta: C4DeltaPlan | None = None,
     ) -> torch.Tensor:
         """Run the full plan+IO swap-in kernel for one layer; return its slot table.
 
@@ -1481,6 +1493,11 @@ class HiSparseCoordinator:
             if self.is_dsv4_hisparse
             else load_cache_to_device_buffer_mla
         )
+        if delta is not None:
+            assert (
+                self.is_dsv4_hisparse and not record_plan and not self.enable_prefetch
+            )
+            swap_in_fn = partial(delta.run, prepare=prefetch)
         skip_io_kwargs = {} if _is_xpu else dict(skip_io=self.skip_io)
         swap_in_fn(
             top_k_tokens=top_k_result,
@@ -1560,6 +1577,18 @@ class HiSparseCoordinator:
             skip_io=self.skip_io,
         )
 
+    def c4_delta_plan(self, rows: slice, step_ctrl, stats) -> C4DeltaPlan:
+        from sglang.kernels.ops.kvcache.c4_delta import C4DeltaPlan
+
+        return C4DeltaPlan(
+            self._c4_delta,
+            self._c4_prefetch_ids[: rows.stop - rows.start],
+            self._c4_prefetch_count,
+            rows.start,
+            stats if stats is not None else step_ctrl[:0],
+            step_ctrl,
+        )
+
     def prefetch_c4_history(
         self,
         *,
@@ -1573,6 +1602,7 @@ class HiSparseCoordinator:
         dirty_meta: torch.Tensor,
         slot_idx: int,
         q_ready: torch.Event | None,
+        delta: C4DeltaPlan | None = None,
     ) -> torch.Event | None:
         """Warm only this rank's rows of the next CSA's private attention KV.
 
@@ -1593,10 +1623,11 @@ class HiSparseCoordinator:
             return None
         if self._pool_layer_index is not None:
             layer_id = self._pool_layer_index[layer_id]
-        # Fork after the producer. The single polling CTA cannot delay the
-        # query D2H that releases its own CPU scorer.
+        # P2 forks after HCA attention and tests the CPU publication once.
+        # Waiting on the D2H event here would defeat that nonblocking check.
+        one_shot = getattr(self, "c4_prefetch_mode", "legacy") in ("oneshot", "delta")
         stream.wait_stream(device_module.current_stream())
-        if q_ready is not None:
+        if q_ready is not None and not one_shot:
             stream.wait_event(q_ready)
         with device_module.stream(stream):
             ids = self._c4_prefetch_ids[:n]
@@ -1611,6 +1642,8 @@ class HiSparseCoordinator:
                 slot_idx,
                 rows.start,
                 self.device_buffer_size,
+                one_shot=one_shot,
+                clean_only=one_shot and delta is None,
             )
             self._run_swap_in_kernel(
                 req_pool_indices[rows],
@@ -1618,6 +1651,7 @@ class HiSparseCoordinator:
                 ids,
                 layer_id,
                 prefetch=True,
+                delta=delta,
             )
             return stream.record_event()
 
@@ -1627,6 +1661,8 @@ class HiSparseCoordinator:
         compressed_seq_lens: torch.Tensor,
         top_k_result: torch.Tensor,
         layer_id: int,
+        *,
+        delta: C4DeltaPlan | None = None,
     ) -> torch.Tensor:
         """Swap selected top-k tokens into device memory and return their indices.
 
@@ -1641,6 +1677,7 @@ class HiSparseCoordinator:
                 compressed_seq_lens,
                 top_k_result,
                 layer_id,
+                delta=delta,
             )
 
         num_reqs = req_pool_indices.size(0)

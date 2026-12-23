@@ -12,7 +12,8 @@ for arg in "$@"; do
     fi
     previous=$arg
 done
-export CUDA_VISIBLE_DEVICES="${DECODE_GPUS:-4,5,6,7}"
+# Inherit gpuq's exact allocation. Validate before any CUDA import.
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from scoutindex_p1_g import allocation; allocation()' "$(dirname -- "$0")"
 export SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=0
 export SGLANG_INDEX_LAYER_AHEAD=1
 export SGLANG_DEBUG_INDEX_AHEAD_SCORING=target_main

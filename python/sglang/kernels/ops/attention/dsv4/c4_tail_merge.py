@@ -82,6 +82,8 @@ def c4_stage_prefetch(
     slot_idx: int,
     row_start: int,
     hot_size: int,
+    one_shot: bool = False,
+    clean_only: bool = False,
 ) -> None:
     """Acquire locally scored historical IDs without touching merge timing."""
     _jit_c4_mailbox_ops_module().stage_prefetch(
@@ -95,6 +97,8 @@ def c4_stage_prefetch(
         slot_idx,
         row_start,
         hot_size,
+        one_shot,
+        clean_only,
     )
 
 

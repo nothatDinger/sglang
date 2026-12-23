@@ -287,6 +287,24 @@ class TestC4CPUIndexer(unittest.TestCase):
                 with envs.SGLANG_DSV4_C4_TIMING_DIR.override(None):
                     self.assertFalse(c4_decode_options().model_timing)
 
+    def test_c4_prefetch_requires_decode_and_master_switch(self):
+        from sglang.srt.layers.attention.dsv4.decode_config import c4_prefetch_mode
+        from sglang.srt.runtime_context import get_context
+
+        for mode in ("oneshot", "delta"):
+            with (
+                self.subTest(mode=mode),
+                envs.SGLANG_DSV4_C4_KV_PREFETCH.override(True),
+                envs.SGLANG_DSV4_C4_PREFETCH_MODE.override(mode),
+            ):
+                for role in ("null", "prefill", "decode"):
+                    with get_context().override_server_args(disaggregation_mode=role):
+                        self.assertEqual(
+                            c4_prefetch_mode(), mode if role == "decode" else "off"
+                        )
+                        with envs.SGLANG_DSV4_C4_KV_PREFETCH.override(False):
+                            self.assertEqual(c4_prefetch_mode(), "off")
+
     def test_model_probe_separates_nested_main_stream_intervals(self):
         mark = c4_timing.ModelMark
         host = torch.zeros(8 + len(mark) * 3, dtype=torch.int64)
@@ -2676,7 +2694,12 @@ class TestC4CPUIndexer(unittest.TestCase):
             with self.subTest(gpu_first=gpu_first):
                 self._check_in_graph_21_csa(gpu_first=gpu_first, prefetch=True)
 
-    def _check_in_graph_21_csa(self, *, gpu_first, prefetch=False):
+    def test_p2_hca_fork_and_commit_preserve_graph_schedule(self):
+        for mode in ("oneshot", "delta"):
+            with self.subTest(mode=mode):
+                self._check_in_graph_21_csa(gpu_first=True, prefetch=True, mode=mode)
+
+    def _check_in_graph_21_csa(self, *, gpu_first, prefetch=False, mode="legacy"):
         import sglang.srt.layers.attention.dsv4.cpu_indexer as cpu_idx_mod
         from sglang.kernels.ops.kvcache.dsv4_index_k_cache import index_key_views
         from sglang.srt.layers.attention.dsv4.cpu_indexer import (
@@ -2757,8 +2780,19 @@ class TestC4CPUIndexer(unittest.TestCase):
         )
 
         if prefetch:
+            backend.hisparse_coordinator.c4_prefetch_mode = mode
             backend.hisparse_coordinator.c4_prefetch_stream = object()
             backend.hisparse_coordinator.prefetch_c4_history = prefetch_history
+            if mode == "delta":
+                plans = iter(range(1, count))
+                backend.hisparse_coordinator.c4_delta_plan = lambda *_: next(plans)
+
+                def swap(top_k_result, layer_id, delta=None, **_):
+                    self.assertEqual(delta, layer_id or None)
+                    self.assertNotIn(layer_id, pending_prefetch.values())
+                    return top_k_result
+
+                backend.hisparse_coordinator.swap_in_selected_pages = swap
 
         # Emulate GPU stream/segment capture and %globaltimer on CPU so all 21 CSAs
         # run through the real C4MailboxPlan + C4MailboxWorker + C4Timing path.
@@ -3003,6 +3037,13 @@ class TestC4CPUIndexer(unittest.TestCase):
                     core.c4_sparse_raw_indices = outputs[i]
                     backend.forward_c4_indexer(weights, weights, indexer, batch)
                     self.assertNotIn(i, pending_prefetch.values())
+                    if mode != "legacy" and i < count - 1:
+                        pred = batch.index_prediction
+                        pred.prefetch_after_hca(2 * i)  # wrong layer, no early warm
+                        self.assertEqual(len(prefetched), i)
+                        pred.prefetch_after_hca(2 * i + 1)
+                        pred.prefetch_after_hca(2 * i + 1)  # no double launch
+                        self.assertEqual(len(prefetched), i + 1)
             end_seg()
 
             self.assertEqual(prefetched, list(range(1, count)) if prefetch else [])

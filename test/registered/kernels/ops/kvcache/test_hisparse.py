@@ -305,6 +305,18 @@ def test_dsv4_prefetch_and_final_swap_use_separate_slot_tables() -> None:
         )
         torch.cuda.current_stream().wait_event(done)
 
+    c.c4_prefetch_mode = "oneshot"
+    warm()  # single-tail dirty, direct warm must skip
+    assert c._c4_prefetch_count.item() == 0
+    meta[0, 1:3] = 0
+    ctrl[0] = 2
+    warm()  # older CPU publication, no polling
+    assert c._c4_prefetch_count.item() == 0
+    sync[0, 8] = 2
+    warm()
+    assert c._c4_prefetch_count.item() == 1
+    c.c4_prefetch_mode = "legacy"
+    meta[0, 1:3] = 1
     warm()
     torch.cuda.synchronize()
     assert c._c4_prefetch_count.item() == 1
@@ -318,7 +330,7 @@ def test_dsv4_prefetch_and_final_swap_use_separate_slot_tables() -> None:
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         warm()
-    ctrl[0], ctrl[2] = 2, 0
+    ctrl[0], ctrl[2] = 3, 0
     graph.replay()
     assert c._c4_prefetch_count.item() == 0
     # The new tail displaced the second historical ID. Resolve it to the
@@ -334,6 +346,127 @@ def test_dsv4_prefetch_and_final_swap_use_separate_slot_tables() -> None:
     assert torch.equal(
         _read_dsv4_token(kv, 76).cpu(), torch.cat(_dsv4_token_pattern(77))
     )
+
+
+@pytest.mark.skipif(not is_cuda(), reason="DSV4 C4 mailbox requires CUDA.")
+def test_dsv4_delta_matches_full_swap_across_graph_replays() -> None:
+    """Cover local offset, a padded rank tail, hits, misses and paging of scales."""
+    import copy
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.kvcache.c4_delta import C4DeltaWorkspace
+    from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    k, hot, n = 32, 64, 9
+    shard = slice(1, n + 1)  # row 0 is remote, row n is graph padding
+    host = torch.randint(
+        256, (2 * n, DSV4_PAGE_BYTES), dtype=torch.uint8, pin_memory=True
+    )
+    kv = torch.randint_like(host, 256, device=dev)
+    c = object.__new__(HiSparseCoordinator)
+    c.is_dsv4_hisparse = True
+    c.enable_prefetch = c.skip_io = False
+    c._pool_layer_index = None
+    c.c4_prefetch_mode = "delta"
+    c.c4_prefetch_stream = torch.cuda.Stream(device=dev)
+    c.mem_pool_host = SimpleNamespace(kv_buffer=[host])
+    c.mem_pool_device = SimpleNamespace(kv_buffer=[kv])
+    c.top_k, c.device_buffer_size = k, hot
+    c.swap_in_block_size, c.item_size_bytes = 256, DSV4_ITEM_BYTES
+    c.req_to_host_pool = torch.arange(128 * n, device=dev).view(n, 128)
+    c.req_device_buffer_token_locs = torch.arange(
+        n * (hot + 1), dtype=torch.int32, device=dev
+    ).view(1, n, -1)
+    c.req_device_buffer_tokens = torch.arange(
+        hot + 1, dtype=torch.int32, device=dev
+    ).repeat(1, n, 1)
+    c.lru_slots = (
+        torch.arange(hot, dtype=torch.int16, device=dev).roll(7).repeat(1, n, 1)
+    )
+    c.top_k_device_locs_buffer = torch.full(
+        (n + 1, k), -99, dtype=torch.int32, device=dev
+    )
+    c.num_real_reqs = torch.tensor([n], dtype=torch.int32, device=dev)
+    c._c4_prefetch_ids = torch.empty_like(c.top_k_device_locs_buffer)
+    c._c4_prefetch_locs = torch.empty_like(c.top_k_device_locs_buffer)
+    c._c4_prefetch_count = torch.empty_like(c.num_real_reqs)
+    c._c4_delta = C4DeltaWorkspace.allocate(n, k, hot, dev)
+    ref = copy.copy(c)
+    ref.mem_pool_device = SimpleNamespace(kv_buffer=[kv.clone()])
+    ref.req_device_buffer_tokens = c.req_device_buffer_tokens.clone()
+    ref.lru_slots = c.lru_slots.clone()
+    ref.top_k_device_locs_buffer = c.top_k_device_locs_buffer.clone()
+
+    reqs = torch.tensor([*range(n), 999], device=dev)
+    lengths = torch.full((n + 1,), 128, dtype=torch.int32, device=dev)
+    lengths[8] = 32
+    ctrl, ctrl_d = alloc_mapped_host_buffer((8,), torch.int64, dev)
+    sync, sync_d = alloc_mapped_host_buffer((1, 16), torch.int64, dev)
+    ids, ids_d = alloc_mapped_host_buffer((n, k), torch.int32, dev)
+    meta, meta_d = alloc_mapped_host_buffer((n, 8), torch.int32, dev)
+    stats, stats_d = alloc_mapped_host_buffer((n, 4), torch.int32, dev)
+    for x in (ctrl, sync, meta, stats):
+        x.zero_()
+    ctrl[0] = ctrl[1] = ctrl[2] = sync[0, 8] = 1
+    ids[:] = torch.tensor([*range(8), *range(64, 88)])
+    meta[:, 0] = 128
+    meta[:2, 1:3] = 1
+    meta[3, 1] = 1  # interior dirty
+    meta[4, 1] = 2  # multi-dirty
+    ids[6, -1] = 127  # newest already present
+    meta[7, 0] = 32
+    final = torch.cat([ids[:1], ids]).to(dev)
+    final[1, 1] = 127  # drop hit
+    final[2, 9] = 127  # drop staged miss, including its scale
+    final[3, 0] = 99  # unexpected change, validate before committing
+    final[8] = torch.arange(32, device=dev)
+    delta = c.c4_delta_plan(shard, ctrl_d, stats_d)
+
+    def prepare():
+        done = c.prefetch_c4_history(
+            req_pool_indices=reqs,
+            compressed_seq_lens=lengths,
+            layer_id=0,
+            rows=shard,
+            step_ctrl=ctrl_d,
+            mailbox_sync=sync_d,
+            hist_indices=ids_d,
+            dirty_meta=meta_d,
+            slot_idx=0,
+            q_ready=None,
+            delta=delta,
+        )
+        torch.cuda.current_stream().wait_event(done)
+
+    def compare():
+        torch.cuda.synchronize()
+        assert torch.equal(kv, ref.mem_pool_device.kv_buffer[0])
+        assert torch.equal(c.req_device_buffer_tokens, ref.req_device_buffer_tokens)
+        assert torch.equal(c.lru_slots, ref.lru_slots)
+        assert torch.equal(c.top_k_device_locs_buffer, ref.top_k_device_locs_buffer)
+
+    prepare()
+    compare()  # no live writes before final IDs
+    c.swap_in_selected_pages(reqs, lengths, final, 0, delta=delta)
+    ref.swap_in_selected_pages(reqs, lengths, final, 0)
+    compare()
+    assert stats[:, 0].tolist() == [2, 2, 0, 0, 0, 1, 1, 0, 0]
+    assert stats[1].tolist() == [2, 16, 15, 8]
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        prepare()
+        c.swap_in_selected_pages(reqs, lengths, final, 0, delta=delta)
+    for seq, ready, abort in ((2, 1, 0), (3, 4, 0), (4, 4, 1), (5, 5, 0)):
+        # Future/old publications and abort must never reuse a previous plan.
+        ctrl[0], sync[0, 8], ctrl[3] = seq, ready, abort
+        stats.zero_()
+        graph.replay()
+        ref.swap_in_selected_pages(reqs, lengths, final, 0)
+        compare()
+        assert bool(stats[:, 0].sum()) == (seq == ready and not abort)
 
 
 @pytest.mark.skipif(is_hip(), reason="DSV4 paged-layout HiSparse test is CUDA-only.")

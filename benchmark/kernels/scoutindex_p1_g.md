@@ -6,12 +6,12 @@
 
 ## 1. 部署
 
-拉取 `scoutindex-amx` 最新代码后，从 SGLang 仓库根目录运行。仓库已包含[一键脚本](run_scoutindex_g.sh)和[启动、压测及统计程序](scoutindex_p1_g.py)。沿用上轮的 Python、CUDA、AMX 和模型环境，按实际情况调整模型路径、结果目录和 GPU 编号。默认使用 D 的 4、5、6、7 号卡和本地端口 30011。
+拉取 `scoutindex-amx` 最新代码后，从 SGLang 仓库根目录运行。仓库已包含[一键脚本](run_scoutindex_g.sh)和[启动、压测及统计程序](scoutindex_p1_g.py)。沿用上轮的 Python、CUDA、AMX 和模型环境，按实际情况调整模型路径和结果目录。在 gpuq 分配的四卡作业内运行，沿用它下发的 CUDA_VISIBLE_DEVICES 及顺序，默认本地端口为 30011。
 
 ```bash
 export MODEL_PATH=/path/to/DeepSeek-V4-Flash-0731
 export LAB=/tmp/scoutindex-g
-export D_GPUS=4,5,6,7
+echo "${CUDA_VISIBLE_DEVICES:?请在 gpuq 四卡作业内运行}"
 export FAKE_PORT=30011
 export G=benchmark/kernels/scoutindex_p1_g.py
 mkdir -p "$LAB"
