@@ -1,0 +1,253 @@
+"""Offline checks. The GPU mask below uses randomly generated, fictional UUIDs."""
+
+import io
+import json
+import math
+import os
+import tempfile
+import unittest
+import uuid
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import scoutindex_g_window as w
+
+
+def fake_layer(i, scout, single):
+    a = 10_000_000 + i * 1_000_000
+    b = a + 100_000
+    c = a + (120_000 if scout or single else 25_000)
+    d, e, f = c + 60_000, c + 35_000 + 60_000, a + 250_000
+    first = i == 0 and scout
+    return [
+        a,
+        0 if single else b,
+        0 if first else c,
+        d,
+        e,
+        f,
+        b if single else 0,
+        c if first else 0,
+    ]
+
+
+def fake_case(job, kind, folder, revision, single):
+    bs = job["target"]
+    scout = kind == "scout"
+    folder.mkdir()
+    (folder / "client.ok").touch()
+    (folder / "bench.jsonl").write_text(
+        json.dumps(
+            {
+                "completed": bs,
+                "total_input_tokens": 32768 * bs,
+                "total_output_tokens": 512 * bs,
+                "duration": 14,
+                "output_throughput": 3510,
+                "concurrency": bs,
+                "mean_ttft_ms": 500,
+                "mean_tpot_ms": 29 if scout else 26,
+                "p95_tpot_ms": 30 if scout else 27,
+            }
+        )
+    )
+    with (folder / "decode-pid1.jsonl").open("w") as f:
+
+        def emit(**kw):
+            print(json.dumps(kw), file=f)
+
+        emit(event="admit", time_ns=1, waits=[{}])
+        emit(event="admit", time_ns=2, waits=[{}] * bs)
+        for fid in range(1, 243):
+            emit(
+                event="decode",
+                scheduler_forward=fid,
+                decode_bs=bs,
+                limit=290,
+                time_ns=fid * (29000000 if scout else 26000000),
+                waiting=0,
+                prealloc=0,
+                transferring=0,
+                retracted=0,
+            )
+            emit(
+                event="graph",
+                scheduler_forward=fid,
+                model_forward=fid + 101,
+                backend=w.BACKENDS[kind],
+                raw_bs=bs,
+                bucket=bs,
+                revision=revision,
+            )
+    for rank in range(4):
+        with (folder / f"window-rank{rank}-pid1.jsonl").open("w") as out:
+            for fwd in range(102, 344):
+                if fwd % 17 != 2:
+                    continue
+                data = {
+                    "rank": rank,
+                    "bs": bs,
+                    "bucket": bs,
+                    "forward": fwd,
+                    "backend": w.BACKENDS[kind],
+                    "graph_ms": 28.0 if scout else 25.0,
+                    "breaks": int(scout),
+                    "hits": [],
+                    "layers": {
+                        str(2 + 2 * i): fake_layer(i, scout, single) for i in range(21)
+                    },
+                }
+                if scout:
+                    data.update(
+                        hits=["enter", "copy", "ready", "exit"],
+                        host_wait_ms=2.8,
+                        callback_ms=0.4,
+                        to_copy_ms=0.1,
+                        after_copy_ms=0.2,
+                        kick_ms=0.1,
+                    )
+                print(json.dumps(data), file=out)
+
+
+class WindowTest(unittest.TestCase):
+    def test_intersections(self):
+        for f in (True, False):
+            for scout in (True, False):
+                for single in (True, False):
+                    mode, t = w.partition(
+                        fake_layer(0 if f else 1, scout, single), f, scout
+                    )
+                    self.assertEqual(mode, "single" if single else "multi")
+                    self.assertAlmostEqual(sum(t[k] for k in w.PARTS), 0.25)
+                    self.assertAlmostEqual(
+                        t["select_exposed_ms"], 0.06 if scout or single else 0
+                    )
+                    self.assertAlmostEqual(
+                        t["swap_exposed_ms"], 0.035 if scout or single else 0.02
+                    )
+        with self.assertRaises(ValueError):
+            w.partition([0] * 8, False, True)
+        with self.assertRaises(ValueError):
+            w.partition(fake_layer(1, True, False), True, True)
+        with self.assertRaises(ValueError):
+            w.partition([1, 2, 3, 8, 5, 6, 0, 0], False, True)
+
+    def test_old_audit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = [
+                {
+                    "bs": 96,
+                    "seed": 11001,
+                    "forward": 17,
+                    "rank": r,
+                    "prepare_gap_ms": g,
+                    "metadata_wait_ms": h,
+                    "prepare_ms": h + 0.5,
+                }
+                for r, (g, h) in enumerate(((0.2, 3), (0.3, 2), (0.4, 4), (0.5, 0.1)))
+            ]
+            w.save(root / "ranks.csv", data)
+            with redirect_stdout(io.StringIO()):
+                w.audit(root, root / "done")
+            got = w.rows(root / "done/by_seed.csv")[0]
+            self.assertAlmostEqual(float(got["before_start_lower_ms_p50"]), 2.25)
+            w.save(root / "ranks.csv", data[1:])
+            with self.assertRaises(ValueError):
+                w.audit(root, root / "missing")
+
+    def test_gather(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            case = root / "scout/wave-test"
+            case.mkdir(parents=True)
+            w.save(
+                root / "scout/trials.csv",
+                [{"bs": 96, "seed": 1, "case": case.name, "status": "ok"}],
+            )
+            data = [
+                {
+                    "forward": 100,
+                    "layer": layer,
+                    "rank": r,
+                    "service_ms": r * 0.01,
+                    "gap_ms": 0.001,
+                    "d2h_wait_ms": 0.002,
+                    "tail_merge_ms": 0.01 * (r + 1),
+                    "tp_gather_ms": 0.01 * (4 - r),
+                }
+                for layer in range(20)
+                for r in range(4)
+            ]
+            w.save(case / "ranks.csv", data)
+            aligned = [
+                {"bs": 96, "seed": 1, "forward": 100, "rank": r} for r in range(4)
+            ]
+            step, counts = w.audit_peers(root, aligned)
+            self.assertAlmostEqual(step[0]["gather_range_ms"], 0.6)
+            self.assertAlmostEqual(step[0]["merge_gather_range_ms"], 0)
+            self.assertEqual(step[0]["opposite_layers"], 20)
+            self.assertEqual(counts[0]["max_gather"], 20)
+            self.assertEqual(counts[3]["slow_cpu_and_min_gather"], 20)
+            self.assertEqual(counts[0]["max_gap"], 0)
+            w.save(case / "ranks.csv", data[1:])
+            with self.assertRaises(ValueError):
+                w.audit_peers(root, aligned)
+
+    def test_end_to_end(self):
+        m = w.setup()
+        mask = ",".join(f"GPU-{uuid.uuid4()}" for _ in range(4))
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict(os.environ, CUDA_VISIBLE_DEVICES=mask),
+        ):
+            root = Path(td)
+            cfg = {
+                "mode": "windows",
+                "probe": "window-v1",
+                "model": "fake",
+                "node_map": "0,0,1,1",
+                "bs": [96],
+                "seed_order": [64, 96],
+                "allocation": mask,
+                "order": ["orig", "scout"],
+            }
+            m.g.dump(root / "config.json", cfg)
+            for kind in cfg["order"]:
+                parent = root / kind
+                parent.mkdir()
+                _a, plan = m.make_plan(cfg, kind, parent, root / "python")
+                self.assertEqual(
+                    [j["seed"] for j in plan["jobs"]], [11001, 11003, 11005]
+                )
+                self.assertEqual(
+                    plan["services"][0]["env"]["CUDA_VISIBLE_DEVICES"], mask
+                )
+                m.g.dump(parent / "plan.json", plan)
+                for j in plan["jobs"]:
+                    fake_case(j, kind, parent / j["case"], m.REF[kind], False)
+            with redirect_stdout(io.StringIO()):
+                w.report(m, root)
+                w.report(m, root)
+            pairs = w.rows(root / "paired.csv")
+            self.assertEqual(len(pairs), 3)
+            for pair in pairs:
+                for k, expected in (
+                    ("graph_ms", 3),
+                    ("select_exposed_ms", 1.2),
+                    ("callback_ms", 0.4),
+                    ("other_ms", 2.6),
+                    ("later_ms", 0),
+                ):
+                    self.assertTrue(
+                        math.isclose(float(pair[k]), expected, abs_tol=1e-7), k
+                    )
+            first = next((root / "scout").glob("wave-*/window-rank3-*.jsonl"))
+            first.rename(first.with_suffix(".unused"))
+            with self.assertRaises(ValueError):
+                w.report(m, root)
+
+
+if __name__ == "__main__":
+    unittest.main()

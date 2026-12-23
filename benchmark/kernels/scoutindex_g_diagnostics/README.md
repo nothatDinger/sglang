@@ -1,0 +1,112 @@
+# 阶段 G 同批量诊断复核
+
+当前优先查 BS 96。三组 seed 在正反序都出现 ScoutIndex 较慢，TPOT 均值的配对差为 +3.0242 ms，稳定步时为 +2.8993 ms，居中 128 步为 +2.7460 ms。BS 64 的顺序波动更大，保留作复核。
+
+本目录的脚本先用已有记录分辨 CPU 同步等待和 GPU 流上真正经过的区间，再按需用原版与 ScoutIndex 的共同起止点定位慢在何处。测试范围为阶段 G、单台 TP4 Decode、fake Prefill。沿用 P1、每 rank 20 线程、NUMA 映射 0,0,1,1、关闭 KV 预取。所有插桩都在临时源码快照中完成。脚本不启动 Prefill 服务，不启用双路评分。
+
+## 运行入口
+
+在 `scoutindex-amx-diagnostics` 分支的仓库根目录执行。需要 Python 3.10 以上。将 `LAB` 指向已有结果的父目录，或指定新的实验目录。输出子目录应当尚不存在。
+
+```bash
+export DIAG_DIR="$PWD/benchmark/kernels/scoutindex_g_diagnostics"
+export WIN="$DIAG_DIR/scoutindex_g_window.py"
+export LAB="${LAB:-$HOME/scoutindex-runs}"
+```
+
+- 已有 `g-match-offline/ranks.csv` 时，直接运行第 1 节的 `audit`。
+- 已有正序、反序和逐层结果时，先用第 1 节的离线脚本生成六张 CSV。
+- 只想测量两版的 CSA 准备时间时，直接进入第 2 节。该实验可以独立运行。
+- 若要重新建立无窗口插桩的基线，见[同批量 TPOT 对照](scoutindex_g_match.md)。
+
+## 1. 复算旧数据，不占 GPU
+
+已有六张 CSV 可跳过这一步。离线脚本默认读取 `$LAB` 下的 `g-match`、`g-match-rev`、`g-match-diag`。各组分布在不同目录时，分别通过 `--main`、`--reverse`、`--diag` 指定实际路径。
+
+```bash
+python "$DIAG_DIR/scoutindex_g_offline.py" "$LAB" --out "$LAB/g-match-offline"
+```
+
+输出包括 `by_seed.csv`、`orders.csv`、`diag_by_seed.csv`、`diagnostic.csv`、`steps.csv` 和 `ranks.csv`。复核主机等待和各 rank 的 Gather 耗时需要保留逐层实验的原始回放。
+
+```bash
+python "$WIN" audit "$LAB/g-match-offline" \
+  --diag "$LAB/g-match-diag" \
+  --out "$LAB/g-window-audit"
+```
+
+若只有包含 `metadata_wait_ms`、`prepare_ms` 和 `prepare_gap_ms` 的 `g-match-offline/ranks.csv`，去掉 `--diag` 可单独核查主机等待。脚本只读输入目录。
+
+- `aligned.csv` 按同一 BS、seed、forward、rank 计算。主机从调用当前流同步到返回得到 W，CUDA 事件从 prepare_start 到 ready 得到 G。ready 在主机同步返回后才入队。在两种计时器对真实时长的读数误差可忽略的条件下，W 中落在 GPU 开始 prepare 之前的时长至少约为 `max(0, W-G)`。脚本按记录计算这个保守下界 `before_start_lower_ms`。其中可能有 GPU 此前已排队的工作、CPU 唤醒延迟等，无法直接折算为步时收益。不要用两个总体 p50 相减来替代逐记录计算。
+- `by_seed.csv` 先取同一步 TP4 的中位数，再取逐步 p50 和 p95。终端最后汇总各 seed 的 p50 中位数。
+- `gather_steps.csv` 使用原始稳定窗口中每个 forward 的 20 层 × 4 个 rank。先对每个 rank 求区间和，再在同层对四个 rank 求极差，最后将 20 层的极差相加。`gather_range_ms` 仅含 Gather，`merge_gather_range_ms` 含 Tail Merge 与 Gather，`path_range_ms` 再计入 d2h_wait 和 gap。若后两者比第一项明显小，说明部分时长差在相邻区间相互抵消。极差不能当作纯等待。
+- `merge_offset_ms` 对每层取 Gather 最短者的 Tail Merge 减去 Gather 最长者的 Tail Merge，再把差值求和。`opposite_layers` 统计该差为正的层数。`paired_layers` 给出两端都无并列的可比层数。
+- `gather_rank.csv` 分 seed 和 rank 统计最长、最短 Gather 以及最大 CPU service、最大 gap 的归属。并列极值跳过。比较 `slow_cpu_and_min_gather`、`slow_cpu_and_max_gather` 时同时看 `max_service` 的分母。时长不能恢复各卡绝对到达时刻，也不能证明谁阻塞了其他 rank。
+
+旧数据的局限是只有 ScoutIndex 的细分计时，缺少原版同一执行窗口。旧版 `gap_ms` 测 CTA 0 的 ready 检查段，采样时 Tail Merge 还会增加完成计数。它们不覆盖全部交接工作。
+
+## 2. 需要定位两版差额时，只跑一个 BS
+
+本节要求下游原有阶段 G 的 NVIDIA CUDA、Triton、AMX 环境。先在仓库根目录导出运行入口中的三个变量。窗口驱动会复用同目录的 `scoutindex_g_match.py`，将 `g_window_probe.py` 复制到两个版本的临时快照中。
+
+```bash
+python "$WIN" check
+python "$DIAG_DIR/test_window.py" -v
+```
+
+`check` 从 Git 对象库读取原版 `36ab1bb121` 与 ScoutIndex `f233fde997`，用临时快照校验插入位置及 Python 语法。若原版提交在另一仓库，给 check 和 run 增加 `--orig-repo /path/to/orig`。测试用合成数据，均不需要 GPU。
+
+在同一个 gpuq 分配的四卡作业内执行。保持调度器给出的 CUDA_VISIBLE_DEVICES 及顺序，不设置 D_GPUS。按实际拓扑调整 NUMA 映射。服务依次启动，每组各跑三个 seed。输出目录需为新目录。
+
+```bash
+: "${MODEL_PATH:?需要模型路径}"
+: "${CUDA_VISIBLE_DEVICES:?请在 gpuq 的 TP4 作业内执行}"
+OUT="$LAB/g-window-96-$(date +%Y%m%d-%H%M%S)"
+python "$WIN" run --model "$MODEL_PATH" --bs 96 --node-map 0,0,1,1 --out "$OUT" --dry-run
+python "$WIN" run --model "$MODEL_PATH" --bs 96 --node-map 0,0,1,1 --out "$OUT"
+```
+
+可用 `python "$WIN" report "$OUT"` 从原始文件复算。默认只测 BS 96，保留上轮 seed 11001、11003、11005，输入 32768、输出 512、共享前缀 32512、cap 290、Top-K 512、热缓存 1024。按 seed 和请求行固定 RID。单轮要求完成数与长度一致，实际 BS 达标、准入结束、无排队、图批量一致，稳定窗口至少含 128 个发批间隔。每 17 个 model forward 采一次，取稳定窗口内完整 TP4 样本，每轮至少 5 组，查看 `eligible` 和 `complete` 判断缺失。每版的 forward ID 单独与各自稳定窗口对齐，两版之间只按 seed 配对。
+
+只有当两版运行分支不同，或同 seed 差值方向波动影响判断时，再考虑 `--bs 64` 或 `--reverse`，分别使用独立的新目录。BS 64 对应 seed 11000、11002、11004。请勿强制让开启 CPU offload 的 ScoutIndex 直接使用 Full Graph。
+
+## 3. 用同一回放的时间判断优先级
+
+`summary.csv` 和 `paired.csv` 的差值均为 ScoutIndex 减原版，单位 ms。正数表示 ScoutIndex 较慢。`trials.csv` 另含每轮 TP 均值的逐步 p50、p95，`ranks.csv` 保存单步单 rank，`layers.csv` 保存单层的窗口。`paired.csv` 的时间列为同 seed 两版的差值，配对数为 3。
+
+先检查 `orig_route`、`scout_route`。多流分支下，原版在旁流启动 Indexer，主流做 Q 和其他准备。ScoutIndex 的 CPU Decode 路径在 KV 与压缩流汇合后才调用 Indexer。多流由设备、图后端、批量等共同决定。BS 96 尤其要核对真实分支。
+
+第一层分解使用同一 rank、同一次回放的值，每个 seed 对完整样本和 rank 等权取均值。跨 seed 只有 `delta_mean` 的下列互斥项保持可加性。用 `delta_median` 和逐 seed 结果复查方向。
+
+```text
+graph_ms = callback_ms + first_ms + later_ms + other_ms
+```
+
+| 指标 | 判断方法 |
+|---|---|
+| graph_ms | 两版都用回放前后 CUDA 事件。先确认诊断下稳定步时与图耗时仍有相同方向的差距。 |
+| callback_ms | ScoutIndex 单个 eager 回调前后 CUDA 事件，覆盖元数据准备到 kick 返回。原版 Full 没有该回调。这里不含下一段提交之后的时间，也不能代表更换图后端的全部影响。 |
+| to_copy_ms / after_copy_ms / kick_ms | 回调入口到元数据复制后标记、该标记到 ready、ready 到回调退出。含主机提交造成的空档，非纯带宽或纯 CPU 算时。host_wait_ms 单列，禁止相加。 |
+| first_ms | 两版首个 CSA 准备窗口。ScoutIndex 此层仍用 GPU 评分，也负责下一层预测。 |
+| later_ms | 两版后续 20 个 CSA 的准备窗口总时间。从主流开始准备 Q/KV 到索引与换入完成并汇合，两版边界相同。 |
+| other_ms | 回放总时长减上述互斥区间。包含其余层、Attention、MLP、图段衔接及计时差异。只用来判断差距是否主要在考察范围之外。 |
+
+仅当两版都是 multi 时，用下式讨论交接重叠。单流分支的主流参照点不同，优先比较完整 later_ms。
+
+```text
+later_ms = front_ms + to_select_ms + select_exposed_ms + swap_exposed_ms + join_ms
+```
+
+主流的 A 是进入准备路径前，B 是 Q 计算和 KV、压缩流汇合后，F 是各项准备完成。Indexer 所在流的 C 在原版开始算分前或 ScoutIndex 进入消费路径前，D、E 在实际换入前后。同一 GPU 使用 globaltimer。先取 A 到 B 为 front，其余各段用 B、max(B,C)、max(B,D)、max(B,E)、F 的相邻差计算，保证 B 之前的旁流工作不会再算一遍。
+
+- `to_select_ms` 是 B 之后、进入评分或消费路径之前的区间，包含可能的下一层 Q 预测提交和 Index Key 写入。
+- `select_exposed_ms` 在 ScoutIndex 包含消费端等待、Tail Merge 和 Gather 在 B 之后的部分。在原版包含对应 GPU 评分和 Top-K 在 B 之后的部分。`swap_exposed_ms` 为换入在 B 之后的部分。`join_ms` 还包含末尾的剩余准备与汇合。
+- `select_span_ms`、`swap_span_ms` 为未按 B 裁剪的完整区间。`after_b_ms` 等于 later_ms 减 front_ms。这些是辅助指标，不与分解再相加。
+- 若两版 later_ms 差值稳定为正，且两版均走多流、增量集中在 select_exposed_ms / swap_exposed_ms，优先评估 P3-5 能否让结果交接早于主流汇合。若增量集中在 to_select_ms，先查预测 Q 的提交顺序和写入依赖。单凭 CPU 的 q_wait_ms 大不能启动 P3-4 改造。
+- 若增量主要在 callback_ms，按三个子段确认机会。若主要在 other_ms，现有证据无法归责给 P3-4 或 P3-5。保持生产逻辑，避免用牺牲容量或省略正确性检查来换取表面收益。
+
+## 4. 测量限制
+
+两版每次图回放都含 21 × 6 个单 warp 时间戳标记。只有采样回放额外记录 CUDA 事件，并在回放结束后异步复制时间表，待完成后读取。不启用原来的 layers、model-timing 或预取统计。插桩本身仍可能影响竞争和重叠。即使标记数量相同，两版的扰动也可能不同。分解用于定位相关区间，无法直接推导优化后能节省的毫秒数。吞吐和 TPOT 验收沿用无此插桩的 scheduler 主测。
+
+离线单测覆盖窗口交集、同层 Gather 对照、旧数据复算和模拟回放。CUDA Graph 的实际执行需要在目标硬件验证。fake Prefill 无法验证真实输出质量、端到端 PD 吞吐或最大并发。
