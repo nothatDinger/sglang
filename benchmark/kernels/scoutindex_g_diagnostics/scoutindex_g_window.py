@@ -4,6 +4,7 @@
 import argparse
 import csv
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -413,9 +414,13 @@ def partition(marks, first, scout):
     result = {k: (v - u) * 1e-6 for k, u, v in zip(PARTS, cuts, cuts[1:])}
     result.update(
         window_ms=(f - a) * 1e-6,
+        window_except_swap_ms=((d - a) + (f - e)) * 1e-6,
         after_b_ms=(f - b) * 1e-6,
         select_span_ms=(d - c) * 1e-6,
         swap_span_ms=(e - d) * 1e-6,
+        select_swap_span_ms=(e - c) * 1e-6,
+        select_clipped_ms=max(0, min(b, d) - c) * 1e-6,
+        swap_clipped_ms=max(0, min(b, e) - d) * 1e-6,
     )
     return route, result
 
@@ -448,8 +453,21 @@ def analyze_sample(raw, kind, bs, seed, bucket):
         stamps = raw["layers"][str(layer)]
         route, intervals = partition(stamps, i == 0, scout)
         check(stamps[0] >= previous, "不同 CSA 窗口发生重叠")
+        # All differences use integer globaltimer values from one GPU. The
+        # first CSA has no preceding CSA in this replay.
+        bounds = {
+            "prev_layer": None,
+            "between_csa_ms": None,
+            "csa_finish_interval_ms": None,
+        }
+        if i:
+            bounds.update(
+                prev_layer=ids[i - 1],
+                between_csa_ms=(stamps[0] - previous) * 1e-6,
+                csa_finish_interval_ms=(stamps[5] - previous) * 1e-6,
+            )
         previous = stamps[5]
-        layers.append(dict(**head, layer=layer, route=route, **intervals))
+        layers.append(dict(**head, layer=layer, route=route, **intervals, **bounds))
     modes = {x["route"] for x in layers}
     check(len(modes) == 1, "单次回放中 CSA 多流分支不一致")
     result = dict(**head, route=modes.pop(), breaks=raw["breaks"])
@@ -474,7 +492,63 @@ def analyze_sample(raw, kind, bs, seed, bucket):
         - result["later_ms"]
     )
     check(result["other_ms"] >= 0, "回放范围小于子区间总时长")
+    result["between_csa_ms"] = sum(r["between_csa_ms"] for r in layers[1:])
+    result["csa_finish_interval_ms"] = sum(
+        r["csa_finish_interval_ms"] for r in layers[1:]
+    )
+    # The CUDA event pair has no shared epoch with globaltimer. Only the
+    # combined head + tail residual can be recovered. Keep its sign.
+    first_a = raw["layers"][str(ids[0])][0]
+    result["edges_ms"] = (
+        result["graph_ms"] - result["callback_ms"] - (previous - first_a) * 1e-6
+    )
+    check(
+        abs(result["between_csa_ms"] + result["edges_ms"] - result["other_ms"]) < 1e-6
+        and abs(
+            result["between_csa_ms"]
+            + result["later_ms"]
+            - result["csa_finish_interval_ms"]
+        )
+        < 1e-6,
+        "跨 CSA 区间分解未闭合",
+    )
     return result, layers
+
+
+def matched_periods(folder, graphs, good, events):
+    """Compare GPU and host periods bounded by the same two stable launches."""
+    launch = {g["model_forward"]: g["scheduler_forward"] for g in graphs}
+    start, stop = launch[good[0]], launch[good[-1]]
+    count = stop - start
+    check(
+        count > 0 and all(launch[b] > launch[a] for a, b in itertools.pairwise(good)),
+        "采样顺序与发批顺序不符",
+    )
+    (trace,) = folder.glob("decode-pid*.jsonl")
+    times = {}
+    with trace.open(encoding="utf8") as f:
+        for line in f:
+            if line.strip():
+                r = json.loads(line)
+                if r["event"] == "decode" and r["scheduler_forward"] in (start, stop):
+                    times[r["scheduler_forward"]] = r["time_ns"]
+    check(len(times) == 2 and times[stop] > times[start], "发批时间戳缺失或逆序")
+    periods = []
+    for rank in range(4):
+        starts = []
+        for fid in good:
+            layers = events[fid, rank]["layers"]
+            starts.append(layers[min(layers, key=int)][0])
+        check(
+            all(b > a for a, b in itertools.pairwise(starts)),
+            "同一 GPU 的首个 CSA 时间戳逆序",
+        )
+        periods.append((starts[-1] - starts[0]) * 1e-6 / count)
+    return {
+        "period_intervals": count,
+        "matched_gpu_period_ms": mean(periods),
+        "matched_dispatch_period_ms": (times[stop] - times[start]) * 1e-6 / count,
+    }
 
 
 def complete_samples(folder, graphs, kind, bs, seed, bucket):
@@ -521,6 +595,7 @@ def complete_samples(folder, graphs, kind, bs, seed, bucket):
         "complete": len(good),
         "breaks": by_rank[0]["breaks"],
     }
+    trial.update(matched_periods(folder, graphs, good, events))
     # Arithmetic means preserve the partition. The median of paired differences
     # is also reported separately, but its component medians need not sum.
     for k in by_rank[0]:
@@ -533,6 +608,34 @@ def complete_samples(folder, graphs, kind, bs, seed, bucket):
             trial[k + "_p50"] = median(tp_means)
             trial[k + "_p95"] = pct95(tp_means)
     return trial, by_rank, layers
+
+
+def interval_summary(details):
+    """Average complete TP4 samples within each seed before pairing the two versions."""
+    valid = [r for r in details if r["prev_layer"] is not None]
+    result = []
+    for (bs, prev, layer), batch in groups(valid, "bs", "prev_layer", "layer").items():
+        seeds = groups(batch, "seed")
+        check(len(seeds) == 3, "相邻 CSA 区间缺少配对")
+        for metric in ("between_csa_ms", "window_ms", "csa_finish_interval_ms"):
+            row = {"bs": bs, "from_layer": prev, "to_layer": layer, "metric": metric}
+            deltas = []
+            for (seed,), pair in seeds.items():
+                by_kind = {
+                    kind: mean(r[metric] for r in samples)
+                    for (kind,), samples in groups(pair, "kind").items()
+                }
+                check(set(by_kind) == set(BACKENDS), "相邻 CSA 区间缺少对照组")
+                delta = by_kind["scout"] - by_kind["orig"]
+                row[f"delta_{seed}"] = delta
+                deltas.append(delta)
+            row.update(
+                delta_mean=mean(deltas),
+                delta_median=median(deltas),
+                positive=sum(x > 0 for x in deltas),
+            )
+            result.append(row)
+    return result
 
 
 def report(m, root):
@@ -583,6 +686,7 @@ def report(m, root):
     save(root / "trials.csv", trials)
     save(root / "ranks.csv", ranks)
     save(root / "layers.csv", details)
+    save(root / "intervals.csv", interval_summary(details))
     metrics = [k for k in trials[0] if k.endswith("_ms")]
     paired = []
     for (bs, seed), batch in groups(trials, "bs", "seed").items():
@@ -615,7 +719,9 @@ def report(m, root):
         a, b = routes.pop()
         print(f"BS={bs} orig={a}, scout={b}")
         if (a, b) != ("multi", "multi"):
-            print("请只比较完整窗口。两版都走多流才适合解读 B 点之后的重叠。")
+            print(
+                "先比较完整窗口。用各版的 select_clipped_ms、swap_clipped_ms 核查 B 点裁剪，不能仅凭路线推断重叠。"
+            )
         for k in metrics:
             d = [p[k] for p in pairs]
             row = {

@@ -16,6 +16,7 @@ export LAB="${LAB:-$HOME/scoutindex-runs}"
 
 - 已有 `g-match-offline/ranks.csv` 时，直接运行第 1 节的 `audit`。
 - 已有正序、反序和逐层结果时，先用第 1 节的离线脚本生成六张 CSV。
+- 已有窗口诊断目录时，直接按第 3 节复算 `other_ms` 和 B 点裁剪量，无需重新启动服务。
 - 只想测量两版的 CSA 准备时间时，直接进入第 2 节。该实验可以独立运行。
 - 若要重新建立无窗口插桩的基线，见[同批量 TPOT 对照](scoutindex_g_match.md)。
 
@@ -68,13 +69,20 @@ python "$WIN" run --model "$MODEL_PATH" --bs 96 --node-map 0,0,1,1 --out "$OUT"
 
 可用 `python "$WIN" report "$OUT"` 从原始文件复算。默认只测 BS 96，保留上轮 seed 11001、11003、11005，输入 32768、输出 512、共享前缀 32512、cap 290、Top-K 512、热缓存 1024。按 seed 和请求行固定 RID。单轮要求完成数与长度一致，实际 BS 达标、准入结束、无排队、图批量一致，稳定窗口至少含 128 个发批间隔。每 17 个 model forward 采一次，取稳定窗口内完整 TP4 样本，每轮至少 5 组，查看 `eligible` 和 `complete` 判断缺失。每版的 forward ID 单独与各自稳定窗口对齐，两版之间只按 seed 配对。
 
-只有当两版运行分支不同，或同 seed 差值方向波动影响判断时，再考虑 `--bs 64` 或 `--reverse`，分别使用独立的新目录。BS 64 对应 seed 11000、11002、11004。请勿强制让开启 CPU offload 的 ScoutIndex 直接使用 Full Graph。
+若需要单独核对低批量或启动顺序，可使用 `--bs 64` 或 `--reverse`，分别使用独立的新目录。BS 64 对应 seed 11000、11002、11004。更换 BS 同时改变工作量，无法单独测出多流的作用。请勿强制让开启 CPU offload 的 ScoutIndex 直接使用 Full Graph。
 
 ## 3. 用同一回放的时间判断优先级
 
+已有 `b6e5d22e85` 生成的窗口诊断目录时，在仓库根目录运行以下命令。将 `OUT` 设为包含 `config.json`、`orig` 和 `scout` 的原始目录。复算会刷新派生的表格和各波次的 `summary.json`，保留原始日志。仅有汇总 CSV 时无法重建相邻层时间戳。
+
+```bash
+: "${OUT:?请指定已有窗口诊断目录}"
+python benchmark/kernels/scoutindex_g_diagnostics/scoutindex_g_window.py report "$OUT"
+```
+
 `summary.csv` 和 `paired.csv` 的差值均为 ScoutIndex 减原版，单位 ms。正数表示 ScoutIndex 较慢。`trials.csv` 另含每轮 TP 均值的逐步 p50、p95，`ranks.csv` 保存单步单 rank，`layers.csv` 保存单层的窗口。`paired.csv` 的时间列为同 seed 两版的差值，配对数为 3。
 
-先检查 `orig_route`、`scout_route`。多流分支下，原版在旁流启动 Indexer，主流做 Q 和其他准备。ScoutIndex 的 CPU Decode 路径在 KV 与压缩流汇合后才调用 Indexer。多流由设备、图后端、批量等共同决定。BS 96 尤其要核对真实分支。
+先检查 `orig_route`、`scout_route`。它们标识 Attention 准备阶段采用的流调度方式。原版多流时使用旁流执行 Indexer，单流时在主流依次执行 Indexer 和 Core Compressor。ScoutIndex 的 CPU Decode 多流路径在 KV 与压缩流汇合后才在主流调用 Indexer。两版即使都是 multi，Indexer 的调度也可能不同。
 
 第一层分解使用同一 rank、同一次回放的值，每个 seed 对完整样本和 rank 等权取均值。跨 seed 只有 `delta_mean` 的下列互斥项保持可加性。用 `delta_median` 和逐 seed 结果复查方向。
 
@@ -91,17 +99,37 @@ graph_ms = callback_ms + first_ms + later_ms + other_ms
 | later_ms | 两版后续 20 个 CSA 的准备窗口总时间。从主流开始准备 Q/KV 到索引与换入完成并汇合，两版边界相同。 |
 | other_ms | 回放总时长减上述互斥区间。包含其余层、Attention、MLP、图段衔接及计时差异。只用来判断差距是否主要在考察范围之外。 |
 
-仅当两版都是 multi 时，用下式讨论交接重叠。单流分支的主流参照点不同，优先比较完整 later_ms。
+### 3.1 分解准备窗口以外的时间
+
+每个 rank 都有 21 个 CSA 准备窗口。A 表示进入准备路径，F 表示准备完成。按同一次回放、同一 GPU 的原始时间戳取差，保留 20 对相邻 CSA。汇总有以下两个关系。
+
+```text
+other_ms = between_csa_ms + edges_ms
+csa_finish_interval_ms = between_csa_ms + later_ms
+```
+
+- `between_csa_ms` 为每个 F 到下一个 A 的耗时之和，包含当前 CSA 后续的 Attention、MLP、中间层、通信和其他衔接工作。CPU 评分也可能与这些工作重叠。
+- `edges_ms` 用图总时间减去回调和首个 A 到最后一个 F 的时长，保留符号。首尾合在一起，包含首个 CSA 之前和最后一个 CSA 之后的其余工作，以及 CUDA Event 与 globaltimer 的计时误差。现有时间戳无法将首尾各自拆开。
+- `csa_finish_interval_ms` 为首个 F 到最后一个 F 的时间。若两个 CSA 之间的时间增加，同时后一个窗口缩短，检查 F 到 F 的净变化，避免只按其中一项归因。
+- `intervals.csv` 按相邻层、指标列出各 seed 的配对差和汇总。每一对的 `window_ms` 属于后一个 CSA。先看差异是否集中在少数区间，再看各 seed 方向是否一致。同一指标的 20 个 `delta_mean` 可加，不能把 20 个配对中位数相加充当整体中位数。
+
+另查 `matched_gpu_period_ms` 和 `matched_dispatch_period_ms`。两者选取稳定窗口中首尾两个完整 TP4 采样批次，分母使用这两个批次之间实际的发批间隔数 `period_intervals`。前者先在各 GPU 内计算两个首层 A 的时间差，再取四卡平均。后者用相同批次的调度发批时间戳。两者都含中间未采样的步骤。`graph_ms` 只统计被采样的单次回放。不能把以上两种周期与 `graph_ms` 的差值直接当作图外等待或插桩开销。
+
+### 3.2 核查 B 点是否裁剪了交接区间
+
+优先比较完整 `later_ms`。下面的分解描述相同版本的主流区间。
 
 ```text
 later_ms = front_ms + to_select_ms + select_exposed_ms + swap_exposed_ms + join_ms
 ```
 
-主流的 A 是进入准备路径前，B 是 Q 计算和 KV、压缩流汇合后，F 是各项准备完成。Indexer 所在流的 C 在原版开始算分前或 ScoutIndex 进入消费路径前，D、E 在实际换入前后。同一 GPU 使用 globaltimer。先取 A 到 B 为 front，其余各段用 B、max(B,C)、max(B,D)、max(B,E)、F 的相邻差计算，保证 B 之前的旁流工作不会再算一遍。
+多流时 B 在 Q 计算和 KV、压缩流汇合后。单流时 B 在调用 Indexer 之前，Core Compressor 仍在后面。Indexer 所在流的 C 在原版开始算分前或 ScoutIndex 进入消费路径前，D、E 在实际换入前后。同一 GPU 使用 globaltimer。先取 A 到 B 为 front，其余各段用 B、max(B,C)、max(B,D)、max(B,E)、F 的相邻差计算，保证 B 之前的旁流工作不会再算一遍。
 
 - `to_select_ms` 是 B 之后、进入评分或消费路径之前的区间，包含可能的下一层 Q 预测提交和 Index Key 写入。
 - `select_exposed_ms` 在 ScoutIndex 包含消费端等待、Tail Merge 和 Gather 在 B 之后的部分。在原版包含对应 GPU 评分和 Top-K 在 B 之后的部分。`swap_exposed_ms` 为换入在 B 之后的部分。`join_ms` 还包含末尾的剩余准备与汇合。
-- `select_span_ms`、`swap_span_ms` 为未按 B 裁剪的完整区间。`after_b_ms` 等于 later_ms 减 front_ms。这些是辅助指标，不与分解再相加。
+- `select_span_ms`、`swap_span_ms` 是未按 B 裁剪的完整区间，`select_swap_span_ms` 为 C 到 E。`select_clipped_ms`、`swap_clipped_ms` 分别统计两个区间中落在 B 之前的时间。查看 `summary.csv` 的 `orig_mean` 和 `scout_mean` 两列。只有核对两边各自的绝对值，才能区分都没有裁剪和裁剪量相同。
+- 若两边的裁剪量都为零，`exposed` 等于对应的 `span`。此时可比较所测区间的耗时，仍应区分原版 GPU 算分与 ScoutIndex 消费 CPU 结果的不同工作内容。不同路线的 `join_ms` 也可能包含不同工作。fake Prefill 不提供真实的提示词 KV，相同 seed 和请求 ID 不能保证两版 Top-K、缓存命中和换入量相同。
+- `window_except_swap_ms` 在每层取 A 到 D 加 E 到 F，汇总后等于 `later_ms - swap_span_ms`。用 `paired.csv` 核查逐 seed 的窗口快慢是否依赖换入时间差。这个数同时排除了 D 到 E 内的其他并行工作，无法预测关闭换入或两版换入量相同时的实际步时。
 - 若两版 later_ms 差值稳定为正，且两版均走多流、增量集中在 select_exposed_ms / swap_exposed_ms，优先评估 P3-5 能否让结果交接早于主流汇合。若增量集中在 to_select_ms，先查预测 Q 的提交顺序和写入依赖。单凭 CPU 的 q_wait_ms 大不能启动 P3-4 改造。
 - 若增量主要在 callback_ms，按三个子段确认机会。若主要在 other_ms，现有证据无法归责给 P3-4 或 P3-5。保持生产逻辑，避免用牺牲容量或省略正确性检查来换取表面收益。
 
