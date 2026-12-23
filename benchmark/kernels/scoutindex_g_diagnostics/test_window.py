@@ -32,7 +32,68 @@ def fake_layer(i, scout, single, base_ns=0):
     ]
 
 
-def fake_case(job, kind, folder, revision, single):
+def fake_edge(kind, rank, fwd):
+    scout = kind == "scout"
+    period = 29_000_000 if scout else 26_000_000
+    # The four device clocks have unrelated epochs, also above float precision.
+    base = 2**57 + rank * 10**12 + period * fwd
+    if scout:
+        offsets = [
+            -500,
+            0,
+            100,
+            200,
+            250,
+            650,
+            850,
+            950,
+            3000,
+            24000,
+            25000,
+            26000,
+            26100,
+            26250,
+            None,
+            None,
+        ]
+    else:
+        offsets = [
+            -250,
+            0,
+            50,
+            None,
+            None,
+            None,
+            None,
+            200,
+            None,
+            None,
+            24000,
+            24900,
+            24950,
+            25000,
+            1400,
+            23400,
+        ]
+    begin = fwd * period + rank * 1000
+    return {
+        "rank": rank,
+        "forward": fwd,
+        "bs": 96,
+        "bucket": 96,
+        "backend": w.BACKENDS[kind],
+        "breaks": int(scout),
+        "hits": ["enter", "copy", "ready", "exit"] if scout else [],
+        "stamps": [base + dt * 1000 if dt is not None else 0 for dt in offsets],
+        "begin_ns": begin,
+        "end_ns": begin + (2_500_000 if scout else 100_000),
+        "wait_ns": 2_000_000 if scout else 0,
+        "copied": fwd % 8 == 0,
+        "logged": fwd % 8 == 1,
+    }
+
+
+def fake_case(job, kind, folder, revision, single, edges=False):
     bs = job["target"]
     scout = kind == "scout"
     folder.mkdir()
@@ -83,6 +144,9 @@ def fake_case(job, kind, folder, revision, single):
     for rank in range(4):
         with (folder / f"window-rank{rank}-pid1.jsonl").open("w") as out:
             for fwd in range(102, 344):
+                if edges:
+                    print(json.dumps(fake_edge(kind, rank, fwd)), file=out)
+                    continue
                 if fwd % 17 != 2:
                     continue
                 # Device epochs differ across ranks. Only same-device differences
@@ -245,8 +309,59 @@ class WindowTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 w.audit_peers(root, aligned)
 
+    def test_edge_timestamps(self):
+        for kind in w.BACKENDS:
+            r = fake_edge(kind, 2, 180)
+            route, t = w.edge_stamps(r, kind, 96, 96)
+            self.assertEqual(route, "multi" if kind == "scout" else "single")
+            _, nxt = w.edge_stamps(fake_edge(kind, 2, 181), kind, 96, 96)
+            nxt[0] += 1
+            delta = w.edge_period(t, nxt)
+            self.assertAlmostEqual(
+                delta["next_load_ms"], 0.499999 if kind == "scout" else 0.249999
+            )
+            self.assertAlmostEqual(
+                sum(
+                    delta[k]
+                    for k in (
+                        "entry_ms",
+                        "metadata_ms",
+                        "to_callback_ms",
+                        "resume_ms",
+                        "pre_csa_ms",
+                    )
+                ),
+                delta["head_ms"],
+            )
+            self.assertAlmostEqual(
+                sum(
+                    delta[k]
+                    for k in ("post_csa_ms", "logits_ms", "graph_tail_ms", "return_ms")
+                ),
+                delta["tail_ms"],
+            )
+            self.assertAlmostEqual(
+                delta["post_to_load_ms"] + delta["next_load_ms"],
+                delta["between_replays_ms"],
+            )
+            with self.assertRaises(ValueError):
+                w.edge_period(nxt, t)
+            for i in range(16):
+                bad = r["stamps"].copy()
+                bad[i] = 0 if bad[i] else t[2]
+                with self.assertRaises(ValueError):
+                    w.edge_stamps({**r, "stamps": bad}, kind, 96, 96)
+            with self.assertRaises(ValueError):
+                w.edge_stamps({**r, "breaks": 2}, kind, 96, 96)
+
     def test_end_to_end(self):
-        m = w.setup()
+        self.check_report(False)
+
+    def test_edge_report(self):
+        self.check_report(True)
+
+    def check_report(self, edges):
+        m = w.setup(edges)
         mask = ",".join(f"GPU-{uuid.uuid4()}" for _ in range(4))
         with (
             tempfile.TemporaryDirectory() as td,
@@ -255,7 +370,7 @@ class WindowTest(unittest.TestCase):
             root = Path(td)
             cfg = {
                 "mode": "windows",
-                "probe": "window-v1",
+                "probe": "edges-v1" if edges else "window-v1",
                 "model": "fake",
                 "node_map": "0,0,1,1",
                 "bs": [96],
@@ -276,12 +391,42 @@ class WindowTest(unittest.TestCase):
                 )
                 m.g.dump(parent / "plan.json", plan)
                 for j in plan["jobs"]:
-                    fake_case(j, kind, parent / j["case"], m.REF[kind], False)
+                    fake_case(j, kind, parent / j["case"], m.REF[kind], False, edges)
             with redirect_stdout(io.StringIO()):
                 w.report(m, root)
                 w.report(m, root)
             pairs = w.rows(root / "paired.csv")
             self.assertEqual(len(pairs), 3)
+            if edges:
+                for pair in pairs:
+                    self.assertEqual(pair["orig_n"], "128")
+                    self.assertEqual(pair["scout_n"], "128")
+                    for k, expected in (
+                        ("matched_gpu_period_ms", 3.0),
+                        ("matched_dispatch_period_ms", 3.0),
+                        ("replay_ms", 1.25),
+                        ("head_ms", 1.2),
+                        ("callback_ms", 0.4),
+                        ("resume_ms", 0.2),
+                        ("csa_span_ms", -1.0),
+                        ("tail_ms", 0.65),
+                        ("edges_ms", 1.85),
+                        ("between_replays_ms", 1.75),
+                        ("next_load_ms", 0.25),
+                        ("host_wait_ms", 2.0),
+                    ):
+                        self.assertAlmostEqual(float(pair[k]), expected, msg=k)
+                steps = w.rows(root / "steps.csv")
+                self.assertEqual(len(steps), 128 * 6)
+                self.assertAlmostEqual(float(steps[0]["host_end_spread_ms"]), 0.003)
+                self.assertEqual(len(w.rows(root / "ranks.csv")), 128 * 6 * 4)
+                first = next((root / "scout").glob("wave-*/window-rank3-*.jsonl"))
+                lines = first.read_text().splitlines(keepends=True)
+                lines.pop(len(lines) // 2)
+                first.write_text("".join(lines))
+                with self.assertRaisesRegex(ValueError, "缺少 TP4"):
+                    w.report(m, root)
+                return
             for pair in pairs:
                 for k, expected in (
                     ("graph_ms", 3),

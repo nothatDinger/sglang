@@ -12,6 +12,8 @@ import signal
 import sys
 import tempfile
 from collections import defaultdict
+from functools import wraps
+from inspect import unwrap
 from pathlib import Path
 from statistics import mean, median
 
@@ -22,6 +24,7 @@ BASE_SHA = "3a8972b3d18199a5f11bd6c3b0d05a5306790d2be8cdc8a520842464971584b3"
 BACKENDS = {"orig": "FullCudaGraphBackend", "scout": "BreakableCudaGraphBackend"}
 PARTS = ("front_ms", "to_select_ms", "select_exposed_ms", "swap_exposed_ms", "join_ms")
 GRAPH_PARTS = ("callback_ms", "first_ms", "later_ms", "other_ms")
+EDGE_PARTS = ("head_ms", "callback_ms", "csa_span_ms", "tail_ms")
 
 
 def check(ok, message):
@@ -236,7 +239,7 @@ def replace(path, old, new):
     path.write_text(src.replace(old, new))
 
 
-def patch(python, kind):
+def patch(python, kind, edges=False):
     srt = python / "sglang/srt"
     model = srt / "models/deepseek_v4.py"
     attn = srt / "layers/attention/dsv4/indexer.py"
@@ -244,14 +247,16 @@ def patch(python, kind):
     probe = srt / "g_window_probe.py"
     probe.write_bytes(PROBE.read_bytes())
     changed = [model, attn, runner, probe]
+    if edges:
+        probe = srt / "g_edge_probe.py"
+        probe.write_bytes((HERE / probe.name).read_bytes())
+        changed.append(probe)
 
     # append a module-level import without interfering with __future__ imports
     def instrument(path):
-        path.write_text(
-            path.read_text() + "\nimport sglang.srt.g_window_probe as _gw\n"
-        )
+        path.write_text(path.read_text() + f"\nimport sglang.srt.{probe.stem} as _gw\n")
 
-    for f in (model, attn, runner):
+    for f in (model, runner):
         instrument(f)
 
     def before(f, anchor, lines):
@@ -286,13 +291,75 @@ def patch(python, kind):
         "            if shared_read_ends is SharedReadEnds.IN_REPLAY:\n",
         "            _gw.finish()\n",
     )
-    # A, B (or B_single) and F are always on the main stream.
+    if kind == "scout":
+        patch_callback(srt, attn, changed, instrument, before)
+    if edges:
+        before(
+            runner,
+            "            if not self.backend.prepare_replay(forward_batch):\n",
+            "            _gw.load(forward_batch)\n",
+        )
+        after(runner, "            def run_once():\n", "                _gw.tick(2)\n")
+        before(
+            runner,
+            "                    out = forward(\n",
+            "                    _gw.tick(7)\n",
+        )
+        after(
+            runner,
+            "                        capture_hook(self, out, forward_batch, num_tokens)\n",
+            "                    _gw.tick(12)\n",
+        )
+        if kind == "scout":
+            metadata = attn.with_name("metadata.py")
+            instrument(metadata)
+            changed.append(metadata)
+            call = (
+                "            self.cpu_indexer.prepare(\n"
+                "                self.page_table, self.compressed_seq_lens, cpu_write_locs\n"
+                "            )\n"
+            )
+            # The eager decorator ends segment 1 and opens segment 2 at this call.
+            replace(
+                metadata,
+                call,
+                "            _gw.tick(3)\n" + call + "            _gw.tick(6)\n",
+            )
+        before(
+            model, "        output = self.logits_processor(\n", "        _gw.tick(10)\n"
+        )
+        after(
+            model,
+            "            output.hidden_states_token_indices = token_indices\n",
+            "        _gw.tick(11)\n",
+        )
+    else:
+        instrument(attn)
+        patch_indexer(model, attn, kind, before, after)
+
+    # Keep the original A and F positions. In edge mode record just the first
+    # A and final F, using different slots for the two execution routes.
     guard = "self.indexer is not None and forward_batch.forward_mode.is_decode()"
     before(
         model,
         "        if enable_multi_stream:\n            # Multi-stream path always fuses cache write into the K kernel,\n",
-        f"        if {guard}:\n            _gw.mark(self.layer_id, 0)\n",
+        f"        if self.layer_id == 2 and {guard}:\n            _gw.tick(8 if enable_multi_stream else 14)\n"
+        if edges
+        else f"        if {guard}:\n            _gw.mark(self.layer_id, 0)\n",
     )
+    before(
+        model,
+        "        if unified_fp8_prefill and is_cp_active(forward_batch):\n",
+        f"        if self.layer_id == 42 and {guard}:\n            _gw.tick(9 if enable_multi_stream else 15)\n"
+        if edges
+        else f"        if {guard}:\n            _gw.mark(self.layer_id, 5)\n",
+    )
+    for f in changed:
+        compile(f.read_text(), str(f), "exec")
+
+
+def patch_indexer(model, attn, kind, before, after):
+    guard = "self.indexer is not None and forward_batch.forward_mode.is_decode()"
     after(
         model,
         "        current_stream.wait_stream(stream_kv)\n        current_stream.wait_stream(stream_compressor)\n",
@@ -302,11 +369,6 @@ def patch(python, kind):
         model,
         "            use_npu_cp_full_metadata = use_cp and _is_npu\n",
         f"            if {guard}:\n                _gw.mark(self.layer_id, 6)\n",
-    )
-    before(
-        model,
-        "        if unified_fp8_prefill and is_cp_active(forward_batch):\n",
-        f"        if {guard}:\n            _gw.mark(self.layer_id, 5)\n",
     )
     # C, D and E use the stream already running the real indexer and swap.
     if kind == "orig":
@@ -335,57 +397,59 @@ def patch(python, kind):
         "            else:\n                # flash_mla C4 attention requires int32 page indices.\n",
         "                _gw.mark(c4_indexer.layer_id, 4)\n",
     )
-    if kind == "scout":
-        cpu = attn.with_name("cpu_indexer.py")
-        bcg = (
-            srt
-            / "model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py"
-        )
-        changed += [cpu, bcg]
-        instrument(cpu)
-        instrument(bcg)
-        anchor = "                    self._break_fns[i]()\n"
-        replace(
-            bcg,
-            anchor,
-            "                    _gw.event('enter')\n"
-            + anchor
-            + "                    _gw.event('exit')\n",
-        )
-        anchor = (
-            "            torch.get_device_module(sync_device).current_stream(\n"
-            "                sync_device\n            ).synchronize()\n"
-        )
-        replace(
-            cpu,
-            anchor,
-            "            _gw.event('copy')\n"
-            + anchor
-            + "            _gw.wait_done()\n",
-        )
-        before(
-            cpu,
-            "        if ws_step is not None:\n            assert self._gpu_first_spec is not None\n",
-            "        _gw.event('ready')\n",
-        )
-    for f in changed:
-        compile(f.read_text(), str(f), "exec")
 
 
-def setup():
+def patch_callback(srt, attn, changed, instrument, before):
+    cpu = attn.with_name("cpu_indexer.py")
+    bcg = (
+        srt
+        / "model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py"
+    )
+    changed += [cpu, bcg]
+    instrument(cpu)
+    instrument(bcg)
+    anchor = "                    self._break_fns[i]()\n"
+    replace(
+        bcg,
+        anchor,
+        "                    _gw.event('enter')\n"
+        + anchor
+        + "                    _gw.event('exit')\n",
+    )
+    anchor = (
+        "            torch.get_device_module(sync_device).current_stream(\n"
+        "                sync_device\n            ).synchronize()\n"
+    )
+    replace(
+        cpu,
+        anchor,
+        "            _gw.event('copy')\n" + anchor + "            _gw.wait_done()\n",
+    )
+    before(
+        cpu,
+        "        if ws_step is not None:\n            assert self._gpu_first_spec is not None\n",
+        "        _gw.event('ready')\n",
+    )
+
+
+def setup(edges=False):
     check(
         hashlib.sha256(BASE.read_bytes()).hexdigest() == BASE_SHA,
         "请使用同一提交中的 scoutindex_g_match.py",
     )
     import scoutindex_g_match as m
 
-    snapshot, log_paths = m.snapshot, m.g.log_paths
+    # Repeated calls (including mode switches in offline checks) must never
+    # instrument the same snapshot twice.
+    snapshot, log_paths = unwrap(m.snapshot), unwrap(m.g.log_paths)
 
+    @wraps(snapshot)
     def with_probe(dst, kind, orig_repo):
         src = snapshot(dst, kind, orig_repo)
-        patch(src, kind)
+        patch(src, kind, edges)
         return src
 
+    @wraps(log_paths)
     def log_files(a):
         return log_paths(a) + list(a.d_logs.glob("window-rank*-pid*.jsonl"))
 
@@ -551,13 +615,7 @@ def matched_periods(folder, graphs, good, events):
     }
 
 
-def complete_samples(folder, graphs, kind, bs, seed, bucket):
-    fids = [x["model_forward"] for x in graphs]
-    check(
-        all(type(x) is int for x in fids) and len(set(fids)) == len(fids),
-        "模型 forward 不唯一",
-    )
-    wanted = {x for x in fids if x % 17 == 2}
+def read_events(folder, wanted):
     events = {}
     for file in folder.glob("window-rank*-pid*.jsonl"):
         with file.open(encoding="utf8") as f:
@@ -572,6 +630,17 @@ def complete_samples(folder, graphs, kind, bs, seed, bucket):
                         f"重复或无效记录 {key}",
                     )
                     events[key] = r
+    return events
+
+
+def complete_samples(folder, graphs, kind, bs, seed, bucket):
+    fids = [x["model_forward"] for x in graphs]
+    check(
+        all(type(x) is int for x in fids) and len(set(fids)) == len(fids),
+        "模型 forward 不唯一",
+    )
+    wanted = {x for x in fids if x % 17 == 2}
+    events = read_events(folder, wanted)
     good = sorted(fid for fid in wanted if all((fid, k) in events for k in range(4)))
     check(len(good) >= 5, f"{folder} 稳定窗口完整 TP4 样本只有 {len(good)} 个")
     by_rank, layers = [], []
@@ -610,6 +679,149 @@ def complete_samples(folder, graphs, kind, bs, seed, bucket):
     return trial, by_rank, layers
 
 
+def edge_stamps(raw, kind, bs, bucket):
+    """Validate one row, mapping single and multi to common A2, F42 landmarks."""
+    scout = kind == "scout"
+    check(
+        raw["backend"] == BACKENDS[kind]
+        and raw["bucket"] == bucket
+        and raw["bs"] == bs
+        and raw["breaks"] == int(scout)
+        and raw["hits"] == (["enter", "copy", "ready", "exit"] if scout else []),
+        "首尾诊断配置或回调不符",
+    )
+    stamps = raw["stamps"]
+    check(
+        len(stamps) == 16 and all(type(t) is int and t >= 0 for t in stamps),
+        "无效首尾时间戳",
+    )
+    t = stamps[:14]
+    if t[8:10] == [0, 0]:
+        t[8:10] = stamps[14:]
+        route = "single"
+    else:
+        check(stamps[14:] == [0, 0], "首尾 CSA 分支不一致")
+        route = "multi"
+    if not scout:
+        check(t[3:7] == [0] * 4, "原版出现断点标记")
+        # Full graph has no break. Attribute entry -> model to metadata.
+        t[3:7] = [t[2]] * 4
+    check(t[0] > 0 and t == sorted(t), f"首尾缺失或逆序 {t}")
+    check(
+        0 < raw["begin_ns"] <= raw["end_ns"]
+        and 0 <= (raw["wait_ns"] if scout else 0) <= raw["end_ns"] - raw["begin_ns"],
+        "主机时间戳异常",
+    )
+    return route, t
+
+
+def edge_period(t, nxt):
+    """One main stream, one device, two adjacent replays. Subtract before casting."""
+    check(t[13] <= nxt[0], "相邻回放时间戳重叠")
+    head = (t[8] - t[1]) - (t[5] - t[4])
+    tail = t[13] - t[9]
+    ns = {
+        "matched_gpu_period_ms": nxt[1] - t[1],
+        "replay_ms": t[13] - t[1],
+        "head_ms": head,
+        "entry_ms": t[2] - t[1],
+        "metadata_ms": (t[3] - t[2]) + (t[7] - t[6]),
+        "to_callback_ms": t[4] - t[3],
+        "resume_ms": t[6] - t[5],
+        "pre_csa_ms": t[8] - t[7],
+        "callback_ms": t[5] - t[4],
+        "csa_span_ms": t[9] - t[8],
+        "tail_ms": tail,
+        "post_csa_ms": t[10] - t[9],
+        "logits_ms": t[11] - t[10],
+        "graph_tail_ms": t[12] - t[11],
+        "return_ms": t[13] - t[12],
+        "edges_ms": head + tail,
+        "between_replays_ms": nxt[1] - t[13],
+        "post_to_load_ms": nxt[0] - t[13],
+        "next_load_ms": nxt[1] - nxt[0],
+    }
+    check(
+        sum(ns[k] for k in EDGE_PARTS) == ns["replay_ms"]
+        and ns["replay_ms"] + ns["between_replays_ms"] == ns["matched_gpu_period_ms"],
+        "连续周期分解未闭合",
+    )
+    return {k: v * 1e-6 for k, v in ns.items()}
+
+
+def edge_samples(folder, graphs, kind, bs, seed, bucket):
+    # Exactly the same 128 intervals as trial()'s center_step_ms. Never
+    # interpolate a missing row or bridge two non-consecutive replays.
+    start = (len(graphs) - 129) // 2
+    center = graphs[start : start + 129]
+    fids = [g["model_forward"] for g in center]
+    check(
+        len(fids) == 129
+        and all(type(fid) is int for fid in fids)
+        and all(b == a + 1 for a, b in itertools.pairwise(fids)),
+        "需要连续的 129 次回放",
+    )
+    events = read_events(folder, set(fids))
+    check(
+        len(events) == 129 * 4,
+        f"{folder} 居中窗口缺少 TP4 记录，实得 {len(events)}/516",
+    )
+    stamps, routes = {}, set()
+    for key, r in events.items():
+        route, stamps[key] = edge_stamps(r, kind, bs, bucket)
+        routes.add(route)
+    check(len(routes) == 1, "居中窗口 CSA 分支发生变化")
+    case = {
+        "kind": kind,
+        "bs": bs,
+        "seed": seed,
+        "bucket": bucket,
+        "route": routes.pop(),
+    }
+    by_rank, steps = [], []
+    for fid, after in itertools.pairwise(fids):
+        peers = []
+        for rank in range(4):
+            r, nxt = events[fid, rank], events[after, rank]
+            values = edge_period(stamps[fid, rank], stamps[after, rank])
+            check(r["end_ns"] <= nxt["begin_ns"], "主机回放逆序")
+            values.update(
+                host_wait_ms=r.get("wait_ns", 0) * 1e-6,
+                host_replay_ms=(r["end_ns"] - r["begin_ns"]) * 1e-6,
+                host_between_ms=(nxt["begin_ns"] - r["end_ns"]) * 1e-6,
+            )
+            peers.append(
+                {
+                    **case,
+                    "forward": fid,
+                    "rank": rank,
+                    "log_io": int(r["copied"] or nxt["logged"]),
+                    **values,
+                }
+            )
+        by_rank.extend(peers)
+        step = {**case, "forward": fid, "log_ranks": sum(p["log_io"] for p in peers)}
+        for k in values:
+            step[k] = mean(p[k] for p in peers)
+        # Only host monotonic timestamps have a common epoch across local TP ranks.
+        for key in ("begin", "end"):
+            times = [events[fid, i][key + "_ns"] for i in range(4)]
+            step[f"host_{key}_spread_ms"] = (max(times) - min(times)) * 1e-6
+        steps.append(step)
+    trial = {
+        **case,
+        "complete": len(steps),
+        "log_steps": sum(s["log_ranks"] > 0 for s in steps),
+    }
+    for k in steps[0]:
+        if k.endswith("_ms"):
+            vals = [s[k] for s in steps]
+            trial[k] = mean(vals)
+            trial[k + "_p50"] = median(vals)
+            trial[k + "_p95"] = pct95(vals)
+    return trial, by_rank, steps
+
+
 def interval_summary(details):
     """Average complete TP4 samples within each seed before pairing the two versions."""
     valid = [r for r in details if r["prev_layer"] is not None]
@@ -641,11 +853,13 @@ def interval_summary(details):
 def report(m, root):
     cfg = m.g.read(root / "config.json")
     check(
-        cfg.get("probe") == "window-v1"
+        cfg.get("probe") in ("window-v1", "edges-v1")
         and cfg["seed_order"] == [64, 96]
         and cfg["order"] in (["orig", "scout"], ["scout", "orig"]),
         "需要窗口诊断输出目录",
     )
+    edges = cfg["probe"] == "edges-v1"
+    samples = edge_samples if edges else complete_samples
     trials, ranks, details = [], [], []
     plans = {}
     for kind, backend in BACKENDS.items():
@@ -659,14 +873,16 @@ def report(m, root):
                 r["status"] == "ok" and r["backend"] == backend,
                 f"无合格主窗口 {r}",
             )
-            sample, by_rank, layers = complete_samples(
+            sample, by_rank, extra = samples(
                 parent / j["case"], graphs, kind, r["bs"], r["seed"], r["bucket"]
             )
+            if edges:
+                sample["matched_dispatch_period_ms"] = r["center_step_ms"]
             for k in ("step_ms", "center_step_ms", "tpot_mean_ms", "tpot_p95_ms"):
                 sample["diagnostic_" + k] = r[k]
             trials.append(sample)
             ranks.extend(by_rank)
-            details.extend(layers)
+            details.extend(extra)
 
     def normalized(plan):
         jobs = []
@@ -677,16 +893,21 @@ def report(m, root):
         return plan["services"][0]["cmd"], jobs
 
     check(normalized(plans["orig"]) == normalized(plans["scout"]), "启动参数或请求不同")
-    sets = {
-        kind: {r["layer"] for r in details if r["kind"] == kind} for kind in BACKENDS
-    }
-    check(
-        sets["orig"] == sets["scout"] and len(sets["orig"]) == 21, "两版 CSA 层号不匹配"
-    )
+    if edges:
+        save(root / "steps.csv", details)
+    else:
+        sets = {
+            kind: {r["layer"] for r in details if r["kind"] == kind}
+            for kind in BACKENDS
+        }
+        check(
+            sets["orig"] == sets["scout"] and len(sets["orig"]) == 21,
+            "两版 CSA 层号不匹配",
+        )
+        save(root / "layers.csv", details)
+        save(root / "intervals.csv", interval_summary(details))
     save(root / "trials.csv", trials)
     save(root / "ranks.csv", ranks)
-    save(root / "layers.csv", details)
-    save(root / "intervals.csv", interval_summary(details))
     metrics = [k for k in trials[0] if k.endswith("_ms")]
     paired = []
     for (bs, seed), batch in groups(trials, "bs", "seed").items():
@@ -703,11 +924,22 @@ def report(m, root):
         }
         for k in metrics:
             rec[k] = y[k] - x[k]
-        check(
-            abs(sum(rec[k] for k in GRAPH_PARTS) - rec["graph_ms"]) < 1e-5
-            and abs(sum(rec[k] for k in PARTS) - rec["later_ms"]) < 1e-5,
-            "分解未闭合",
-        )
+        if edges:
+            check(
+                abs(
+                    sum(rec[k] for k in EDGE_PARTS)
+                    + rec["between_replays_ms"]
+                    - rec["matched_gpu_period_ms"]
+                )
+                < 1e-5,
+                "首尾配对分解未闭合",
+            )
+        else:
+            check(
+                abs(sum(rec[k] for k in GRAPH_PARTS) - rec["graph_ms"]) < 1e-5
+                and abs(sum(rec[k] for k in PARTS) - rec["later_ms"]) < 1e-5,
+                "分解未闭合",
+            )
         paired.append(rec)
     save(root / "paired.csv", paired)
     print("仅作含标记的同批量诊断。差值为 ScoutIndex 减原版，单位 ms。")
@@ -718,7 +950,11 @@ def report(m, root):
         check(len(routes) == 1, "不同 seed 的执行分支变化")
         a, b = routes.pop()
         print(f"BS={bs} orig={a}, scout={b}")
-        if (a, b) != ("multi", "multi"):
+        if edges:
+            print(
+                "居中 128 个连续间隔，依次核对图头、回调、A2 至 F42、图尾和回放间隔。"
+            )
+        elif (a, b) != ("multi", "multi"):
             print(
                 "先比较完整窗口。用各版的 select_clipped_ms、swap_clipped_ms 核查 B 点裁剪，不能仅凭路线推断重叠。"
             )
@@ -764,6 +1000,9 @@ def main():
     for name in ("check", "run"):
         p = sub.add_parser(name)
         p.add_argument("--orig-repo", type=Path, default=Path.cwd())
+        p.add_argument(
+            "--edges", action="store_true", help="连续测量图头、图尾和回放间隔"
+        )
         if name == "run":
             p.add_argument("--model", default=os.getenv("MODEL_PATH"))
             p.add_argument("--bs", type=int, choices=(64, 96), default=96)
@@ -774,7 +1013,7 @@ def main():
     args = parser.parse_args()
     if args.action == "audit":
         return audit(args.folder, args.out, args.diag)
-    m = setup()
+    m = setup(getattr(args, "edges", False))
     if args.action == "report":
         return report(m, args.folder)
     if args.action == "check":
@@ -792,7 +1031,7 @@ def main():
     args.out = args.out.resolve()
     cfg = {
         "mode": "windows",
-        "probe": "window-v1",
+        "probe": "edges-v1" if args.edges else "window-v1",
         "model": args.model,
         "node_map": args.node_map,
         "bs": [args.bs],

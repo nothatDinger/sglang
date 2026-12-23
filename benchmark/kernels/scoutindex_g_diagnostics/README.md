@@ -17,6 +17,7 @@ export LAB="${LAB:-$HOME/scoutindex-runs}"
 - 已有 `g-match-offline/ranks.csv` 时，直接运行第 1 节的 `audit`。
 - 已有正序、反序和逐层结果时，先用第 1 节的离线脚本生成六张 CSV。
 - 已有窗口诊断目录时，直接按第 3 节复算 `other_ms` 和 B 点裁剪量，无需重新启动服务。
+- 已确认差额主要落在 `edges_ms` 时，直接跑第 4 节的 `--edges`。原始日志缺少首尾时间戳，无法离线分开图头、图尾和回放间隔。
 - 只想测量两版的 CSA 准备时间时，直接进入第 2 节。该实验可以独立运行。
 - 若要重新建立无窗口插桩的基线，见[同批量 TPOT 对照](scoutindex_g_match.md)。
 
@@ -133,8 +134,59 @@ later_ms = front_ms + to_select_ms + select_exposed_ms + swap_exposed_ms + join_
 - 若两版 later_ms 差值稳定为正，且两版均走多流、增量集中在 select_exposed_ms / swap_exposed_ms，优先评估 P3-5 能否让结果交接早于主流汇合。若增量集中在 to_select_ms，先查预测 Q 的提交顺序和写入依赖。单凭 CPU 的 q_wait_ms 大不能启动 P3-4 改造。
 - 若增量主要在 callback_ms，按三个子段确认机会。若主要在 other_ms，现有证据无法归责给 P3-4 或 P3-5。保持生产逻辑，避免用牺牲容量或省略正确性检查来换取表面收益。
 
-## 4. 测量限制
+## 4. 用连续 128 步分开图头、图尾和回放间隔
 
-两版每次图回放都含 21 × 6 个单 warp 时间戳标记。只有采样回放额外记录 CUDA 事件，并在回放结束后异步复制时间表，待完成后读取。不启用原来的 layers、model-timing 或预取统计。插桩本身仍可能影响竞争和重叠。即使标记数量相同，两版的扰动也可能不同。分解用于定位相关区间，无法直接推导优化后能节省的毫秒数。吞吐和 TPOT 验收沿用无此插桩的 scheduler 主测。
+BS 96 现有窗口诊断的三个 seed 均值差为 `callback_ms +0.3813`、首个 A 到最后 F 合计 `−0.6682`、`edges_ms +2.6085`，相加为采样回放差 `+2.3216 ms`。其中 `edges_ms` 是混用两类计时器得到的首尾残差。整段 GPU 周期差 `+4.3784 ms` 包括未采样步骤。二者相差的 2.0568 ms 不能直接归到图外，也不能用来补算 CPU 阻塞。以下实验让每个分项都来自同一批连续回放、同一 GPU 的 globaltimer。
+
+在仓库根目录运行。前两行检查不占 GPU。测量沿用第 2 节配置，使用同一次 gpuq 的四卡分配，保留卡序，不手动指定任何卡号。只启动 Decode，原版与 ScoutIndex 各三个 seed，共六轮。无需重跑原来的窗口或 layers 组。
+
+```bash
+WIN=benchmark/kernels/scoutindex_g_diagnostics/scoutindex_g_window.py
+python "$WIN" check --edges
+python benchmark/kernels/scoutindex_g_diagnostics/test_window.py -v
+
+: "${MODEL_PATH:?需要模型路径}"
+: "${CUDA_VISIBLE_DEVICES:?请在 gpuq 的 TP4 作业内执行}"
+OUT="${LAB:-$HOME/scoutindex-runs}/g-edges-96-$(date +%Y%m%d-%H%M%S)"
+python "$WIN" run --edges --model "$MODEL_PATH" --bs 96 --node-map 0,0,1,1 --out "$OUT" --dry-run
+python "$WIN" run --edges --model "$MODEL_PATH" --bs 96 --node-map 0,0,1,1 --out "$OUT"
+```
+
+运行结束自动生成表格。复算用 `python "$WIN" report "$OUT"`，脚本根据 `config.json` 区分两种格式。每轮取稳定窗口居中的 129 个连续 forward，产生 128 个相邻间隔。必须四个 rank 记录齐全，图后端、断点数和回调顺序符合预期，时间戳有效且有序。先在每个 rank 内做整数时间差，再取 TP4 均值，按步、seed 求均值。对比量均为 ScoutIndex 减原版。
+
+### 4.1 先看整步，再定位差额
+
+先看 `summary.csv` 的 `matched_gpu_period_ms` 和 `matched_dispatch_period_ms`，后者等于同一段的 `diagnostic_center_step_ms`。前者从本步回放前到下步回放前，后者从调度发批到下次发批。两者均值接近说明周期相符，不能据此区分 GPU 运算和等待。若差距方向和无标记主测不一致，先排查运行波动和插桩干扰。
+
+```text
+matched_gpu_period_ms = replay_ms + between_replays_ms
+replay_ms = head_ms + callback_ms + csa_span_ms + tail_ms
+edges_ms = head_ms + tail_ms
+head_ms = entry_ms + metadata_ms + to_callback_ms + resume_ms + pre_csa_ms
+tail_ms = post_csa_ms + logits_ms + graph_tail_ms + return_ms
+between_replays_ms = post_to_load_ms + next_load_ms
+```
+
+| 区间 | 设备主流上的起止点与判断 |
+|---|---|
+| `entry_ms` | 回放前到图内首标记，含图提交和排队影响。 |
+| `metadata_ms` | 图首到模型调用前，扣除第一段图末到第二段图首的时间。含捕获钩子与元数据准备。 |
+| `to_callback_ms`、`callback_ms`、`resume_ms` | 从第一段图末到进入回调、回调内、回调结束到第二段图首。原版无断点，三项按 0 计。若增量集中于此，优先核查元数据交接、主机唤醒和第二段提交。 |
+| `pre_csa_ms` | 模型调用前到 L2 的 A，含输入、前两层和 L2 前段。若这段增长，检查 TP 到达差异，不能直接归到 CPU 评分。 |
+| `csa_span_ms` | L2 的 A 到 L42 的 F，覆盖准备窗口及其间所有工作。只用首尾两层的分支标记核对路线。 |
+| `post_csa_ms` | L42 的 F 到 logits 处理前，含最后一层的 Attention、MLP 和末端处理。 |
+| `logits_ms`、`graph_tail_ms`、`return_ms` | logits 处理、处理结束到图尾标记、图尾标记到回放返回后的设备标记。 |
+| `post_to_load_ms`、`next_load_ms` | 本轮回放后到下轮准备输入前、再到下轮回放前。含输出处理、采样、调度、输入装载及可能的空闲。若增量集中于此，优先查两次提交之间的 CPU 与 GPU 协同。 |
+
+### 4.2 核对稳定性和主机侧证据
+
+- `paired.csv` 含三个 seed 的差值，每行两版的 `orig_n`、`scout_n` 均应为 128。重点核对五项互斥区间的方向是否一致。只有同口径均值可相加。原窗口使用 CUDA Event 测量回放，新模式使用设备标记，不能跨实验相减估收益。
+- `trials.csv` 给出每轮均值和逐步 p50、p95。`steps.csv` 为 6 × 128 行，`ranks.csv` 为 6 × 128 × 4 行。若均值受个别尖峰影响，按 seed、forward 和 rank 回查。新模式不生成逐层表。
+- 主机的 `host_wait_ms` 是元数据同步等待，包含在 `host_replay_ms` 内。`host_between_ms` 为主机上本次回放调用结束至下次调用前的时间。单机 TP4 的 `host_begin_spread_ms` 和 `host_end_spread_ms` 分别表示四个进程提交前和调用返回后的主机时间戳极差。主机指标只能辅助定位，不能加到设备周期上，也不能据此判定某个 rank 阻塞了其他卡。
+- 每 8 个目标批次异步复制一块记录，后续轮询已完成事件再写日志，无新增 GPU 同步。`log_io` 标记本步回放后提交复制或下步装载前写日志，`log_ranks` 统计该间隔涉及的 rank 数。可按此检查回放间隔尖峰与日志是否相关。未落盘的尾块不会用于插值。
+
+## 5. 测量限制
+
+第 2 节的窗口实验中，两版每次图回放都含 21 × 6 个单 warp 时间戳标记。只有采样回放额外记录 CUDA 事件，并在回放结束后异步复制时间表，待完成后读取。第 4 节的 `--edges` 替换了全部逐层插桩，原版每步 10 个设备标记，ScoutIndex 另有 4 个断点标记。不启用原来的 layers、model-timing 或预取统计。插桩本身仍可能影响竞争和重叠，尤其是断点处的额外提交。分解用于定位相关区间，无法直接推导优化后能节省的毫秒数。吞吐和 TPOT 验收沿用无此插桩的 scheduler 主测。
 
 离线单测覆盖窗口交集、同层 Gather 对照、旧数据复算和模拟回放。CUDA Graph 的实际执行需要在目标硬件验证。fake Prefill 无法验证真实输出质量、端到端 PD 吞吐或最大并发。
