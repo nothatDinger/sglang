@@ -11,6 +11,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import scoutindex_g_edge_audit as audit
 import scoutindex_g_window as w
 
 
@@ -354,6 +355,57 @@ class WindowTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 w.edge_stamps({**r, "breaks": 2}, kind, 96, 96)
 
+    def test_adjacent_step_skew(self):
+        # Rank 3 takes 4 ms longer before the model. The other three then
+        # spend 4 ms more inside pre. Current-step 'between' is unrelated.
+        prev, curr = {}, {}
+        for i in range(4):
+            lag = 4 if i == 3 else 0
+            prev[i] = {
+                "between_replays_ms": 1 + lag,
+                "post_to_load_ms": 0.5,
+                "next_load_ms": 0.5 + lag,
+                "tail_ms": 1,
+            }
+            curr[i] = {
+                "between_replays_ms": 50 + i,
+                "head_ms": 7 - lag,
+                "pre_csa_ms": 6 - lag,
+                "callback_ms": 0.25,
+            }
+        m, _, longest, shortest = audit.boundary(prev, curr)
+        self.assertEqual((longest, shortest), (3, 3))
+        self.assertEqual(m["before_model_range_ms"], 4)
+        self.assertEqual(m["pre_min_ms"], 2)
+        self.assertEqual(m["pre_above_min_ms"], 3)
+        self.assertEqual(m["through_a2_range_ms"], 0)
+        self.assertEqual(m["f42_to_a2_range_ms"], 0)
+        # A uniform extra interval raises the minimum without any TP skew.
+        m, _, longest, shortest = audit.boundary([prev[0]] * 4, [curr[0]] * 4)
+        self.assertIsNone(longest)
+        self.assertIsNone(shortest)
+        self.assertEqual(m["pre_min_ms"], 6)
+        self.assertEqual(m["pre_above_min_ms"], 0)
+
+    def test_sync_bounds(self):
+        model, a2 = [], []
+        for i in range(4):
+            r = fake_edge("scout", i, 180)
+            _, t = w.edge_stamps(r, "scout", 96, 96)
+            delay = 4_000_000 if i == 3 else 0
+            r.update(begin_ns=delay + 1_000, end_ns=delay + 2_501_000)
+            t[8] += 4_000_000 - delay
+            model.append(audit.host_interval(r, t, 7))
+            a2.append(audit.host_interval(r, t, 8))
+        low, high = audit.spread_bounds(model)
+        self.assertLess(low, 4)
+        self.assertGreater(high, 4)
+        lo_a2, hi_a2 = audit.spread_bounds(a2)
+        self.assertEqual(lo_a2, 0)
+        self.assertGreater(low, hi_a2)
+        with self.assertRaises(ValueError):
+            audit.host_interval({**r, "end_ns": r["begin_ns"]}, t, 7)
+
     def test_end_to_end(self):
         self.check_report(False)
 
@@ -420,6 +472,28 @@ class WindowTest(unittest.TestCase):
                 self.assertEqual(len(steps), 128 * 6)
                 self.assertAlmostEqual(float(steps[0]["host_end_spread_ms"]), 0.003)
                 self.assertEqual(len(w.rows(root / "ranks.csv")), 128 * 6 * 4)
+                with redirect_stdout(io.StringIO()):
+                    audit.audit(root, root / "audit")
+                    audit.audit(root, root / "csv", csv_only=True)
+                self.assertEqual(len(w.rows(root / "audit/boundaries.csv")), 127 * 6)
+                self.assertEqual(len(w.rows(root / "audit/by_rank.csv")), 24)
+                self.assertEqual(len(w.rows(root / "audit/scout_bounds.csv")), 3)
+                self.assertFalse((root / "csv/scout_bounds.csv").exists())
+                self.assertEqual(
+                    w.rows(root / "audit/arrival.csv"), w.rows(root / "csv/arrival.csv")
+                )
+                verified = {r["metric"]: r for r in w.rows(root / "audit/verified.csv")}
+                self.assertAlmostEqual(
+                    float(verified["between_replays_ms"]["delta_mean"]), 1.75
+                )
+                self.assertEqual(len(w.rows(root / "audit/by_log.csv")), 12)
+                pairs[0]["between_replays_ms"] = "1.6171"
+                w.save(root / "paired.csv", pairs)
+                with self.assertRaisesRegex(
+                    ValueError, "paired 11001 between_replays_ms"
+                ):
+                    audit.audit(root, root / "bad")
+                self.assertFalse((root / "bad").exists())
                 first = next((root / "scout").glob("wave-*/window-rank3-*.jsonl"))
                 lines = first.read_text().splitlines(keepends=True)
                 lines.pop(len(lines) // 2)

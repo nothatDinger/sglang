@@ -18,6 +18,7 @@ export LAB="${LAB:-$HOME/scoutindex-runs}"
 - 已有正序、反序和逐层结果时，先用第 1 节的离线脚本生成六张 CSV。
 - 已有窗口诊断目录时，直接按第 3 节复算 `other_ms` 和 B 点裁剪量，无需重新启动服务。
 - 已确认差额主要落在 `edges_ms` 时，直接跑第 4 节的 `--edges`。原始日志缺少首尾时间戳，无法离线分开图头、图尾和回放间隔。
+- 已有 `--edges` 结果时，按第 4.3 节复核逐 seed 差值和上一步到本步的 TP4 时间分布。全程离线。
 - 只想测量两版的 CSA 准备时间时，直接进入第 2 节。该实验可以独立运行。
 - 若要重新建立无窗口插桩的基线，见[同批量 TPOT 对照](scoutindex_g_match.md)。
 
@@ -184,6 +185,53 @@ between_replays_ms = post_to_load_ms + next_load_ms
 - `trials.csv` 给出每轮均值和逐步 p50、p95。`steps.csv` 为 6 × 128 行，`ranks.csv` 为 6 × 128 × 4 行。若均值受个别尖峰影响，按 seed、forward 和 rank 回查。新模式不生成逐层表。
 - 主机的 `host_wait_ms` 是元数据同步等待，包含在 `host_replay_ms` 内。`host_between_ms` 为主机上本次回放调用结束至下次调用前的时间。单机 TP4 的 `host_begin_spread_ms` 和 `host_end_spread_ms` 分别表示四个进程提交前和调用返回后的主机时间戳极差。主机指标只能辅助定位，不能加到设备周期上，也不能据此判定某个 rank 阻塞了其他卡。
 - 每 8 个目标批次异步复制一块记录，后续轮询已完成事件再写日志，无新增 GPU 同步。`log_io` 标记本步回放后提交复制或下步装载前写日志，`log_ranks` 统计该间隔涉及的 rank 数。可按此检查回放间隔尖峰与日志是否相关。未落盘的尾块不会用于插值。
+
+### 4.3 已有首尾记录时，先离线检查 TP 到达差异
+
+在诊断分支的仓库根目录执行。将 `OUT` 设为第 4 节运行完成的目录，直接使用原始文件，保留完整数值精度。此命令只读输入，输出目录应当尚不存在。不需要 GPU、模型、服务或 PyTorch。
+
+```bash
+: "${OUT:?请指定已有的 --edges 输出目录}"
+DIAG_DIR=benchmark/kernels/scoutindex_g_diagnostics
+python "$DIAG_DIR/scoutindex_g_edge_audit.py" "$OUT" --out "${OUT%/}-audit"
+```
+
+只有 `ranks.csv`、`steps.csv`、`trials.csv`、`paired.csv` 和 `summary.csv` 时，可加 `--csv-only`。原始记录齐全时保留默认模式，额外核查 ScoutIndex 主机时钟。脱敏或拷贝后请保留同一轮的五张原始 CSV，避免使用手工整理或截断精度的表格。
+
+**先核对数字。** 脚本从每轮 128 × 4 条 rank 记录逐步重算设备时长，检查各段闭合、TP4 完整性、连续 forward、逐 seed 差值及汇总均值和中位数。遇到不一致会报出字段和复算值。确认五张表属于同一次运行后，如需刷新派生表，保留原始目录副本再使用第 4 节的 `report`。`verified.csv` 同一行给出每个 seed 的差值及汇总，建议直接引用该表。
+
+**再对齐相邻两步。** `between_replays_ms[i-1]` 从上一步回放后到本步回放前。`pre_csa_ms[i]` 在本步模型入口之后。不能把同一行的两项用于判断本步是否因上一步晚到而等待。每轮 128 条记录可组成 127 对，脚本在同一卡内计算下列时长。
+
+```text
+before_model[i] = between_replays[i-1] + head[i] - pre_csa[i] + callback[i]
+through_a2[i]   = before_model[i] + pre_csa[i]
+pre_ms          = pre_min_ms + pre_above_min_ms
+```
+
+最后一式在每步四卡上取均值、最小值和两者之差，再对步骤取均值。只在 127 对内检查这条恒等式，和 128 步的整轮统计分开读。最小值也可能含等待。
+
+| 输出 | 用途 |
+|---|---|
+| `arrival.csv` | 比较两版每个 seed 的 `pre_min_ms`、`pre_above_min_ms` 以及从前一步回放结束到本步模型入口、A2 的四卡时长极差。 |
+| `runs.csv` | 每版每 seed 的绝对值。`same_rank / unique_extremes` 表示前段最长与 pre 最短落在同一 rank 的比例，两端任一并列则跳过。检查 `host_begin_spread_ms`、`host_end_spread_ms` 辅助判断主机提交差异。 |
+| `boundaries.csv` | 逐对列出 forward、前一间隔的日志标记及各指标。可改用上一步 F42 为起点，比较 `f42_to_model_range_ms` 和 `f42_to_a2_range_ms`，检查结论是否依赖起点。 |
+| `by_rank.csv`、`by_log.csv` | 分 rank 检查上一步输出处理、本步装载、主机等待。按前一间隔是否有探针复制或写日志分组。该标签不含调度器原有的日志写入，不能据此排除全部插桩干扰。 |
+| `scout_bounds.csv` | 有原始 ScoutIndex 回放时，估算每步四卡到达模型入口、A2 的时间极差范围，再对 128 步取均值。 |
+
+若 `pre` 增量主要在 `pre_above_min_ms`，同时 `through_a2_range_ms` 比 `before_model_range_ms` 明显小、前段长的 rank 经常在 pre 用时短，优先排查各 rank 到达不齐。若 `pre_min_ms` 同样增长且极差不收窄，继续查四卡共同经历的输入处理、前两层路径和同步点。前一回放结束时各卡也可能未对齐，所以单看时长极差无法恢复绝对到达顺序。
+
+在 TP 分片、输入未分散且非空的路径上，词嵌入可能先做 All-Reduce。ScoutIndex 的 `prepare()` 在模型入口前唤醒后台线程，首个 CSA 内才发出下一层预测 Q。以上现象可以提示启动或汇合时序问题，无法直接测量某次 All-Reduce、AMX 或 CPU 轮询的代价。
+
+#### ScoutIndex 主机同步提供的时间范围
+
+本方法仅用于原配置的单机 TP4，假定各进程共享单调主机时钟，设备与主机的纳秒时长误差可忽略，且元数据同步仍在记录标记的同一流上。用 `B`、`E` 表示主机回放调用前后的时间，`W` 为主机元数据同步等待。设备标记 2 是第一段图首，4 和 5 是回调进出，7 和 8 是模型入口与 A2。2 在 B 之后执行，4 必须在同步返回前执行，5 在同步返回后执行。对同一卡的标记 j（7 或 8），用以下区间估算它在主机时钟上的位置。
+
+```text
+L[j] = B + max(T[j] - T[2], W + T[j] - T[5])
+U[j] = E + (T[j] - T[4])
+```
+
+四卡极差下界取 `max(0, max(L) - min(U))`，上界取不同卡之间最大的 `U[r] - L[s]`。只对同一 GPU 的设备时间戳做差。原版没有这个同步点，无法套用。`contraction_detected` 统计入口极差下界大于 A2 极差上界的步数，`contraction_lower_ms` 为该差截零后在所有步骤的均值。范围相交时只能说证据不足。极差收窄也不能折算成消除等待后的步时收益。
 
 ## 5. 测量限制
 
