@@ -13,13 +13,23 @@ for arg in "$@"; do
     previous=$arg
 done
 # Inherit gpuq's exact allocation. Validate before any CUDA import.
-python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from scoutindex_p1_g import allocation; allocation()' "$(dirname -- "$0")"
+python - "$(dirname -- "${BASH_SOURCE[0]}")" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scoutindex_p1_g import allocation
+
+try:
+    allocation()
+except ValueError as exc:
+    sys.exit(str(exc))
+PY
 export SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=0
-export SGLANG_INDEX_LAYER_AHEAD=1
+export SGLANG_INDEX_LAYER_AHEAD=0
 export SGLANG_DEBUG_INDEX_AHEAD_SCORING=target_main
 export SGLANG_DSV4_C4_INDEX_GRAPH_MODE=in_graph
 export SGLANG_DSV4_C4_FIRST_CSA_GPU=1
-export SGLANG_DSV4_C4_KV_PREFETCH="${SGLANG_DSV4_C4_KV_PREFETCH:-1}"
+export SGLANG_DSV4_C4_KV_PREFETCH="${SGLANG_DSV4_C4_KV_PREFETCH:-0}"
 export SGLANG_DEBUG_HISPARSE_SKIP_IO=0
 export SGLANG_DSV4_CPU_INDEXER_PIN_CORES=1
 export SGLANG_DSV4_CPU_INDEXER_THREADS="${THREADS:-11}"

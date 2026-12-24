@@ -4,22 +4,26 @@
 
 ## 1. 三组各测什么
 
+本分支的 [P2 脚本](scoutindex_p2_g.py)为三组显式指定 `--layer-ahead 1`，沿用原有的跨层预测。若要测取消预测的代价，请单独运行 [Layer-ahead A/B](scoutindex_g_ab.md)，两组都关闭预取。当前层 Q 在 HCA 探测之后才产生，`ahead=0` 时运行时会跳过 `oneshot` 和 `delta`，保留正常换入。阶段 G 单组脚本会拒绝该无效组合。
+
 | 目录 | 总开关 `SGLANG_DSV4_C4_KV_PREFETCH` | `SGLANG_DSV4_C4_PREFETCH_MODE` | 换入策略 |
 |---|---:|---|---|
 | `off/` | 0 | 忽略 | P1 只执行最终 Swap |
 | `oneshot/` | 1 | `oneshot` | P2-1 在 HCA Attention 结束后检查一次 CPU 发布，仅提前换入无脏写的长序列，保留最终完整 Swap |
 | `delta/` | 1 | `delta` | P2-2 同一时机准备本 rank 的命中、缺失和 LRU 计划，支持无脏写及单个最新 token 更新，最终校验并提交一次 |
 
-总开关默认关闭。只设置总开关为 1 时保留旧的 `legacy` 轮询行为，本轮不跑该组。新模式仅对 `--disaggregation-mode decode` 的 CUDA HiSparse C4 CPU offload、`in_graph` 和单 token Decode 路径生效。Prefill 沿用原有启动方式。手动使用 D 端时选择以下一组环境变量，切换后重启服务并重新捕获图。
+总开关默认关闭。只设置总开关为 1 时保留旧的 `legacy` 轮询行为，本轮不跑该组。新模式仅对 `--disaggregation-mode decode` 的 CUDA HiSparse C4 CPU offload、`in_graph` 和单 token Decode 路径生效。Prefill 沿用原有启动方式。手动启动 D 端时将以下一组环境变量传给 `sglang.launch_server`，切换后重启服务并重新捕获图。`launch_scoutindex_p0.sh` 固定使用当前层 Q，复测 P2 请用本页第 2 节命令。
 
 ```bash
 # P2-2。验证 P2-1 时把 delta 换成 oneshot
+export SGLANG_INDEX_LAYER_AHEAD=1
 export SGLANG_DSV4_C4_KV_PREFETCH=1
 export SGLANG_DSV4_C4_PREFETCH_MODE=delta
 ```
 
 ```bash
 # 关闭所有 C4 KV 预取，仍保留原有的 CPU Top-K 和最终换入
+export SGLANG_INDEX_LAYER_AHEAD=1
 export SGLANG_DSV4_C4_KV_PREFETCH=0
 ```
 

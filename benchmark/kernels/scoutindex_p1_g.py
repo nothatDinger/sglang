@@ -23,6 +23,19 @@ from pathlib import Path
 PY = sys.executable
 HOST = "127.0.0.1"
 IL = 32768
+RUN_FIELDS = (
+    "stage",
+    "variant",
+    "layer_ahead",
+    "threads",
+    "node_map",
+    "model_timing",
+    "kv_prefetch",
+    "prefetch_mode",
+    "cap",
+    "trace",
+    "common",
+)
 WAIT = (
     "pd_prealloc_ms",
     "pd_bootstrap_ms",
@@ -78,12 +91,12 @@ def d_env(a, folder):
     env = {
         "SGLANG_AUTO_NUMA_BIND": "0",
         "SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD": "0",
-        "SGLANG_INDEX_LAYER_AHEAD": "1",
+        "SGLANG_INDEX_LAYER_AHEAD": str(a.layer_ahead),
         "SGLANG_DEBUG_INDEX_AHEAD_SCORING": "target_main",
         "SGLANG_DSV4_C4_INDEX_GRAPH_MODE": "in_graph",
         "SGLANG_DSV4_C4_FIRST_CSA_GPU": "1",
         "SGLANG_DSV4_C4_KV_PREFETCH": str(a.kv_prefetch),
-        "SGLANG_DSV4_C4_PREFETCH_MODE": a.prefetch_mode,
+        "SGLANG_DSV4_C4_PREFETCH_MODE": a.prefetch_mode if a.kv_prefetch else "legacy",
         "SGLANG_DSV4_CPU_INDEXER_SHORT_LUT": str(int("short_lut" in flags)),
         "SGLANG_DSV4_CPU_INDEXER_PIPELINE": str(int("pipelined" in flags)),
         "SGLANG_DSV4_CPU_INDEXER_FUSED_QUERY": str(int("fused_query" in flags)),
@@ -105,7 +118,7 @@ def d_env(a, folder):
     return env
 
 
-def allocation():
+def allocation() -> str:
     """Keep gpuq's physical mask and rank order. Never infer or renumber IDs."""
     mask = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     ids = mask.split(",")
@@ -114,11 +127,7 @@ def allocation():
         re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", x)
         for x in ids
     )
-    if (
-        not (numeric or uuids)
-        or len(ids) != 4
-        or len(set(mask.lower().split(","))) != 4
-    ):
+    if not (numeric or uuids) or len(ids) != 4 or len({x.lower() for x in ids}) != 4:
         raise ValueError("Expected four distinct GPUs in gpuq's CUDA_VISIBLE_DEVICES")
     return mask
 
@@ -254,6 +263,7 @@ def make_plan(a):
         stage=a.stage,
         action=a.action,
         variant=a.variant,
+        layer_ahead=a.layer_ahead,
         model_timing=a.model_timing,
         kv_prefetch=a.kv_prefetch,
         prefetch_mode=a.prefetch_mode if a.kv_prefetch else "off",
@@ -585,6 +595,34 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def plan_ahead(plan):
+    # Older runs only recorded the value in the Decode environment.
+    value = int(plan["services"][0]["env"]["SGLANG_INDEX_LAYER_AHEAD"])
+    if value not in (0, 1) or plan.get("layer_ahead", value) != value:
+        raise ValueError("Inconsistent layer-ahead settings in plan.json")
+    return value
+
+
+def check_affinity(groups, threads):
+    for group in groups:
+        occupied = set()
+        for row in group:
+            pinned = set(row["pinned_cpus"])
+            observed = {cpu for cpu in row["observed_cpus"] if cpu >= 0}
+            # OpenMP may leave lanes unused. Every observed lane must be local.
+            if (
+                len(pinned) != threads
+                or pinned & occupied
+                or not observed
+                or not observed <= pinned
+                or any(layer["threads"] != threads for layer in row["layers"])
+            ):
+                raise ValueError(
+                    f"Check CPU affinity for rank {row['rank']} in layers.txt"
+                )
+            occupied.update(pinned)
+
+
 def check_layers(analyzer, root, plan, bs):
     groups, _ = analyzer.read_groups(root, bs, 4, 3)
     flags = VARIANTS[plan["variant"]]
@@ -598,18 +636,34 @@ def check_layers(analyzer, root, plan, bs):
     if not scored:
         raise ValueError("No CPU-scored layers")
     if any(
-        len(r["layers"]) != 21 or not r["layers"][0].get("gpu_resident")
+        len(r["layers"]) != 21
+        or not r["layers"][0].get("gpu_resident")
+        or any(layer.get("gpu_resident") for layer in r["layers"][1:])
         for group in groups
         for r in group
     ):
         raise ValueError("Expected Flash with 21 CSA layers and the first on GPU")
+    env = plan["services"][0]["env"]
+    if env.get("SGLANG_DSV4_CPU_INDEXER_NUMA_NODES"):
+        check_affinity(groups, plan["threads"])
+    ahead = plan_ahead(plan)
+    if any(
+        layer["predicted"] != (ahead and i > 0)
+        or layer["staged_next"] != (ahead and i < 20)
+        for group in groups
+        for row in group
+        for i, layer in enumerate(row["layers"])
+    ):
+        raise ValueError("Unexpected C4 query schedule")
     if plan["model_timing"] and any(
         not r.get("model_layers")
-        or sum("predict_ms" in layer for layer in r["model_layers"]) != 20
+        or sum("predict_ms" in layer for layer in r["model_layers"]) != 20 * ahead
+        or sum("index_query_ms" in layer for layer in r["model_layers"])
+        != 20 * (1 - ahead)
         for group in groups
         for r in group
     ):
-        raise ValueError("Missing GPU model markers or incomplete prediction coverage")
+        raise ValueError("Missing GPU model markers or incomplete query coverage")
     if any(not layer.get("amx") for _, layer in scored):
         raise ValueError("AMX fallback detected, inspect layers.txt")
     for flag in ("short_lut", "pipelined", "fused_query"):
@@ -646,9 +700,19 @@ def check_layers(analyzer, root, plan, bs):
     values = [analyzer.step_metrics(g) for g in groups]
     summary = {
         "tp_samples": len(groups),
+        "predicted_layers": sum(layer["predicted"] for layer in groups[0][0]["layers"]),
+        "staged_next_layers": sum(
+            layer["staged_next"] for layer in groups[0][0]["layers"]
+        ),
         "projection_rows_min": min(layer["projection_rows"] for _, layer in scored),
         "projection_rows_max": max(layer["projection_rows"] for _, layer in scored),
     }
+    # Old timing logs have no graph counters. Keep those reports readable.
+    for key in ("graph_breaks", "graph_segments"):
+        if key in groups[0][0]:
+            counts = [row[key] for group in groups for row in group]
+            summary[key + "_min"] = min(counts)
+            summary[key + "_max"] = max(counts)
     for flag in ("short_lut", "pipelined", "fused_query"):
         summary[flag + "_pct"] = round(
             100 * statistics.mean(bool(layer.get(flag)) for _, layer in scored), 2
@@ -682,6 +746,7 @@ def report(folder):
     plan.setdefault("prefetch_mode", "legacy" if plan["kv_prefetch"] else "off")
     if plan["stage"] != "G" or plan.get("variant") not in VARIANTS:
         raise ValueError("Expected a P1 Stage G plan")
+    plan["layer_ahead"] = plan_ahead(plan)
     analyzer = None
     if plan["trace"] == "layers":
         spec = importlib.util.spec_from_file_location("c4_analyzer", ANALYZER)
@@ -692,19 +757,7 @@ def report(folder):
     groups = defaultdict(list)
     for j in plan["jobs"]:
         root = folder / j["case"]
-        row = {
-            k: plan[k]
-            for k in (
-                "stage",
-                "variant",
-                "model_timing",
-                "kv_prefetch",
-                "prefetch_mode",
-                "cap",
-                "trace",
-                "common",
-            )
-        }
+        row = {k: plan[k] for k in RUN_FIELDS}
         row.update({k: v for k, v in j.items() if k != "cmd"})
         row["status"] = "pending"
         if root.exists():
@@ -736,21 +789,7 @@ def report(folder):
         valid = [r for r in group if r["status"] == "ok"]
         entry = {
             k: group[0][k]
-            for k in (
-                "stage",
-                "variant",
-                "model_timing",
-                "kv_prefetch",
-                "prefetch_mode",
-                "cap",
-                "trace",
-                "common",
-                "kind",
-                "ol",
-                "clients",
-                "target",
-                "requests",
-            )
+            for k in (*RUN_FIELDS, "kind", "ol", "clients", "target", "requests")
         }
         entry.update(
             planned=len(group),
@@ -768,7 +807,7 @@ def report(folder):
         table.append(entry)
     write_csv(folder / "groups.csv", table)
     lines = [
-        f"{plan['stage']} {plan['variant']}  model_timing={plan['model_timing']}  prefetch={plan['prefetch_mode']}  trace={plan['trace']}  cap={plan['cap']}  common={plan['common']}  repeats={plan['repeat']}"
+        f"{plan['stage']} {plan['variant']}  layer_ahead={plan['layer_ahead']}  model_timing={plan['model_timing']}  prefetch={plan['prefetch_mode']}  trace={plan['trace']}  cap={plan['cap']}  common={plan['common']}  repeats={plan['repeat']}"
     ]
     for kind, ol in dict.fromkeys((r["kind"], r["ol"]) for r in table):
         part = [r for r in table if (r["kind"], r["ol"]) == (kind, ol)]
@@ -862,7 +901,7 @@ def run_trial(a, plan, j, children):
     )
 
 
-def options():
+def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     modes = p.add_subparsers(dest="action", required=True)
     modes.add_parser("report", help="recompute one run").add_argument("out", type=Path)
@@ -871,7 +910,20 @@ def options():
     s.add_argument("--model", default=os.getenv("MODEL_PATH"))
     s.add_argument("--out", required=True, type=Path, help="new output directory")
     s.add_argument("--variant", choices=VARIANTS, required=True)
-    s.add_argument("--kv-prefetch", type=int, choices=[0, 1], default=1)
+    s.add_argument(
+        "--layer-ahead",
+        type=int,
+        choices=[0, 1],
+        default=0,
+        help="Use current CSA inputs (0, default) or predict from the previous CSA (1)",
+    )
+    s.add_argument(
+        "--kv-prefetch",
+        type=int,
+        choices=[0, 1],
+        default=0,
+        help="Enable C4 KV prefetch on Decode for comparison (default: off)",
+    )
     s.add_argument(
         "--prefetch-mode", choices=["legacy", "oneshot", "delta"], default="legacy"
     )
@@ -898,7 +950,7 @@ def options():
     s.add_argument("--timeout", type=int, default=3600)
     s.add_argument("--startup-timeout", type=int, default=2400)
     s.add_argument("--dry-run", action="store_true")
-    a = p.parse_args()
+    a = p.parse_args(argv)
     a.out = a.out.resolve()
     if a.action == "report":
         return a
@@ -906,6 +958,8 @@ def options():
         p.error("Set MODEL_PATH or --model")
     if a.fixed_rids and (a.bs != [288] or a.ol != [512]):
         p.error("--fixed-rids requires --bs 288 --ol 512")
+    if a.kv_prefetch and a.prefetch_mode in ("oneshot", "delta") and not a.layer_ahead:
+        p.error("P2 HCA prefetch requires --layer-ahead 1")
     if a.model_timing and a.trace != "layers":
         p.error("--model-timing requires --trace layers")
     if (
@@ -933,10 +987,7 @@ def options():
     return a
 
 
-def main():
-    a = options()
-    if a.action == "report":
-        return int(report(a.out) > 0)
+def run(a):
     plan = make_plan(a)
     if plan["jobs"][-1]["seed"] >= 2**32:
         raise ValueError("Use smaller seeds")
@@ -953,7 +1004,7 @@ def main():
         raise ValueError("Run from the SGLang repository root")
     flags = Path("python/sglang/srt/environ.py").read_text()
     if "SGLANG_DSV4_C4_LOCAL_PREDICTION" not in flags:
-        raise ValueError("Use the scoutindex-amx branch with the ScoutIndex P1 changes")
+        raise ValueError("This checkout lacks the ScoutIndex P1 changes")
     preflight(plan["services"])
     a.out.mkdir(parents=True, exist_ok=False)
     dump(a.out / "plan.json", plan)
@@ -978,6 +1029,13 @@ def main():
         finally:
             bad = report(a.out)
     return int(bad > 0)
+
+
+def main():
+    a = options()
+    if a.action == "report":
+        return int(report(a.out) > 0)
+    return run(a)
 
 
 if __name__ == "__main__":

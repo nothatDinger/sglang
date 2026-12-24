@@ -1,6 +1,7 @@
 """Offline checks, no CUDA context or server is created."""
 
 import csv
+import io
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -35,6 +37,21 @@ class TestStageG(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 runner.allocation()
+
+    def test_p2_probe_requires_a_predicted_query(self):
+        args = ["run", "G", "--variant", "p1", "--out", "unused", "--model", "fake"]
+        for mode in ("oneshot", "delta"):
+            flags = [*args, "--kv-prefetch", "1", "--prefetch-mode", mode]
+            with self.subTest(mode=mode):
+                with (
+                    redirect_stderr(io.StringIO()) as err,
+                    self.assertRaises(SystemExit),
+                ):
+                    runner.options([*flags, "--layer-ahead", "0"])
+                self.assertIn("--layer-ahead 1", err.getvalue())
+                self.assertEqual(
+                    runner.options([*flags, "--layer-ahead", "1"]).prefetch_mode, mode
+                )
 
     def test_three_modes_and_paired_report(self):
         mask = ",".join("GPU-" + str(uuid.uuid4()) for _ in range(4))
@@ -64,6 +81,7 @@ class TestStageG(unittest.TestCase):
                 self.assertEqual(dry.count("CUDA_VISIBLE_DEVICES=" + mask), 3)
                 self.assertEqual(dry.count("--disaggregation-mode decode"), 3)
                 self.assertEqual(dry.count("--fake-prefill"), 9)
+                self.assertEqual(dry.count("SGLANG_INDEX_LAYER_AHEAD=1"), 3)
                 self.assertEqual(dry.count("SGLANG_DSV4_C4_KV_PREFETCH=0"), 1)
                 self.assertEqual(
                     dry.count("SGLANG_DSV4_C4_MODEL_TIMING=1"),
@@ -90,6 +108,8 @@ class TestStageG(unittest.TestCase):
                         "G",
                         "--variant",
                         "p1",
+                        "--layer-ahead",
+                        "1",
                         "--out",
                         str(folder),
                         "--bs",

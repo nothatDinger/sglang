@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from statistics import median
 
-from scoutindex_p1_g import allocation, write_csv
+from scoutindex_p1_g import allocation, plan_ahead, write_csv
 
 RUNNER = Path(__file__).resolve().with_name("scoutindex_p1_g.py")
 SEEDS = (11000, 11001, 11002)
@@ -105,6 +105,7 @@ def trials(root, mode, config):
     env = service["env"]
     if (
         any(plan.get(k) != v for k, v in expected.items())
+        or plan_ahead(plan) != 1
         or service["name"] != "D"
         or "fake" not in service["cmd"]
         or env["CUDA_VISIBLE_DEVICES"] != config["allocation"]
@@ -120,6 +121,7 @@ def trials(root, mode, config):
             if (
                 seed in result
                 or row["status"] != "ok"
+                or row.get("layer_ahead", "1") != "1"
                 or row["trace"] != config["trace"]
                 or row["prefetch_mode"] != mode
                 or int(row["target"]) != 288
@@ -205,6 +207,8 @@ print(json.dumps([dict(name=p.name, uuid=str(getattr(p, 'uuid', '')), pci_bus_id
             args.model,
             "--variant",
             "p1",
+            "--layer-ahead",
+            "1",
             "--fixed-rids",
             "--kv-prefetch",
             str(int(mode != "off")),

@@ -49,6 +49,10 @@ else:
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.decode_config import (
+    c4_in_graph_enabled,
+    c4_prefetch_mode,
+)
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -773,8 +777,6 @@ class HiSparseCoordinator:
             max_num_req_slots=max_num_req_slots,
         )
 
-        from sglang.srt.layers.attention.dsv4.decode_config import c4_prefetch_mode
-
         self.c4_prefetch_stream = None
         self.c4_prefetch_mode = c4_prefetch_mode() if self.is_dsv4_hisparse else "off"
         if (
@@ -784,9 +786,7 @@ class HiSparseCoordinator:
             and not self.skip_io
             and not self.enable_prefetch
             and getattr(kvcache, "offload_c4_indexer", False)
-            and envs.SGLANG_INDEX_LAYER_AHEAD.get()
-            and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
-            and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
+            and c4_in_graph_enabled()
         ):
             # Keep speculative IDs/slots separate from live attention. In
             # delta mode the HCA fork and CSA join serialize scratch reuse.
@@ -1604,7 +1604,7 @@ class HiSparseCoordinator:
         q_ready: torch.Event | None,
         delta: C4DeltaPlan | None = None,
     ) -> torch.Event | None:
-        """Warm only this rank's rows of the next CSA's private attention KV.
+        """Warm only this rank's rows of the selected CSA's private attention KV.
 
         The regular swap after merge + TP gather remains authoritative. It
         resolves the reserved newest slot and fills misses from other ranks.

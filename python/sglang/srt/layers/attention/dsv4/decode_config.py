@@ -15,9 +15,27 @@ def _is_pd_prefill() -> bool:
     )
 
 
+def c4_layer_ahead_enabled() -> bool:
+    return not _is_pd_prefill() and envs.SGLANG_INDEX_LAYER_AHEAD.get()
+
+
+def c4_in_graph_enabled() -> bool:
+    """Gate the Decode mailbox and its GPU pool budget for either Q source."""
+    return (
+        not _is_pd_prefill()
+        and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
+        and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
+    )
+
+
+def c4_kv_prefetch_enabled() -> bool:
+    """Do not allocate C4 prefetch resources on a PD prefill worker."""
+    return not _is_pd_prefill() and envs.SGLANG_DSV4_C4_KV_PREFETCH.get()
+
+
 def c4_prefetch_mode() -> str:
     """Keep existing opt-in behavior, but never install P2 outside PD decode."""
-    if not envs.SGLANG_DSV4_C4_KV_PREFETCH.get() or _is_pd_prefill():
+    if not c4_kv_prefetch_enabled():
         return "off"
     mode = envs.SGLANG_DSV4_C4_PREFETCH_MODE.get()
     if mode == "legacy":
@@ -31,7 +49,9 @@ def c4_prefetch_mode() -> str:
         raise ValueError(
             "SGLANG_DSV4_C4_PREFETCH_MODE expects legacy, oneshot or delta"
         )
-    return mode
+    # The HCA probe precedes the current CSA's Q. Only a prediction can
+    # have published a query by then. Keep ordinary swap for current Q.
+    return mode if c4_layer_ahead_enabled() else "off"
 
 
 def index_numa_nodes() -> str | None:
