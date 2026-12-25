@@ -1,0 +1,340 @@
+{
+  "_meta": {
+    "description": "ScoutIndex SIGOPS ATC 2027 Background & Design-Justification Evaluation Data",
+    "is_placeholder": true,
+    "note": "Replace placeholder numbers with measured values from scripts/*.py, set is_placeholder=false, and re-run: python3 benchmark/scoutindex_bg_eval/plot_bg_figures.py",
+    "hardware_profile": {
+      "gpu_model": "8x NVIDIA H100-80GB SXM5 (TP=8)",
+      "cpu_model": "Dual-Socket Intel Xeon Platinum 8480+ (Sapphire Rapids, AMX-BF16 + AVX-512, 2x56 Physical Cores)",
+      "pcie_gen": "PCIe 5.0 x16 per GPU (~55 GB/s measured pinned H2D, 64 GB/s unidirectional peak)"
+    }
+  },
+  "bg0_hbm_footprint": {
+    "table1_per_rank": [
+      {
+        "model": "DeepSeek-V4-Flash (4:1 C4)",
+        "sparse_layers": "21 CSA (of 61)",
+        "indexer_precision": "FP8 (128 B + 4 B scale)",
+        "indexer_k_mib": 86.62,
+        "hot_kv_mib": 48.74,
+        "ratio_pct": 177.7
+      },
+      {
+        "model": "GLM-5.3 (IndexShare DSA)",
+        "sparse_layers": "39 Unique (78 total)",
+        "indexer_precision": "FP8 (128 B + 4 B scale)",
+        "indexer_k_mib": 643.5,
+        "hot_kv_mib": 203.0,
+        "ratio_pct": 317.0
+      },
+      {
+        "model": "DeepSeek-V3.2 (1:1 DSA)",
+        "sparse_layers": "61 DSA",
+        "indexer_precision": "FP8 (128 B + 4 B scale)",
+        "indexer_k_mib": 1006.5,
+        "hot_kv_mib": 158.75,
+        "ratio_pct": 634.0
+      }
+    ],
+    "context_scaling_dsv4_mib": {
+      "context_k": [
+        33,
+        64,
+        128,
+        256,
+        512
+      ],
+      "indexer_k_mib": [
+        22.33,
+        43.31,
+        86.62,
+        173.25,
+        346.5
+      ],
+      "hot_kv_mib": [
+        48.74,
+        48.74,
+        48.74,
+        48.74,
+        48.74
+      ],
+      "swa_c128_mib": [
+        16.3,
+        17.12,
+        18.82,
+        22.22,
+        29.02
+      ]
+    }
+  },
+  "bg1_pcie_streaming": {
+    "target_tpot_ms": 30.0,
+    "context_len": 131072,
+    "tp_size": 8,
+    "pcie_gen4_peak_gbs": 25.0,
+    "pcie_gen5_peak_gbs": 55.0,
+    "batch_sizes": [
+      16,
+      32,
+      64
+    ],
+    "models": {
+      "DS-V4-Flash": {
+        "required_bw_gbs": [
+          48.4,
+          96.9,
+          193.7
+        ]
+      },
+      "GLM-5.3": {
+        "required_bw_gbs": [
+          359.9,
+          719.7,
+          1439.5
+        ]
+      },
+      "DS-V3.2": {
+        "required_bw_gbs": [
+          562.9,
+          1125.7,
+          2251.5
+        ]
+      }
+    },
+    "measured_pcie_h2d": {
+      "single_gpu_pinned_h2d_gbs": 55.2,
+      "all_8gpu_concurrent_h2d_per_gpu_gbs": 51.4,
+      "hisparse_kv_miss_baseline_bw_gbs": 12.6
+    }
+  },
+  "bg2_cudagraph_modes": {
+    "context_len": 131072,
+    "tp_size": 8,
+    "batch_sizes": [
+      1,
+      8,
+      16,
+      32,
+      64
+    ],
+    "modes": {
+      "Eager (--disable-cuda-graph)": {
+        "tpot_ms": [
+          46.5,
+          51.2,
+          56.8,
+          66.4,
+          83.5
+        ],
+        "host_launch_overhead_ms": [
+          28.4,
+          29.1,
+          30.2,
+          31.8,
+          34.0
+        ]
+      },
+      "Breakable Graph (22 Segments, split)": {
+        "tpot_ms": [
+          29.8,
+          34.5,
+          39.6,
+          48.9,
+          64.8
+        ],
+        "host_launch_overhead_ms": [
+          11.6,
+          12.3,
+          13.4,
+          15.1,
+          17.6
+        ]
+      },
+      "ScoutIndex Single Main Graph (in_graph)": {
+        "tpot_ms": [
+          18.4,
+          22.1,
+          25.9,
+          32.8,
+          46.2
+        ],
+        "host_launch_overhead_ms": [
+          0.45,
+          0.48,
+          0.52,
+          0.58,
+          0.65
+        ]
+      }
+    }
+  },
+  "bg3_cpu_indexer_latency": {
+    "context_len": 131072,
+    "compressed_slots_per_req": 32768,
+    "threads_per_rank": 14,
+    "batch_sizes": [
+      1,
+      8,
+      16,
+      32,
+      64
+    ],
+    "naive_pytorch_unpack_qkt_ms": [
+      1.85,
+      11.4,
+      21.8,
+      42.5,
+      84.2
+    ],
+    "naive_pytorch_topk_ms": [
+      0.42,
+      2.85,
+      5.6,
+      11.1,
+      22.4
+    ],
+    "cpp_fp32_dot_nth_elem_ms": [
+      0.58,
+      3.45,
+      6.7,
+      13.1,
+      25.9
+    ],
+    "scoutindex_amx_qkt_ms": [
+      0.09,
+      0.34,
+      0.62,
+      1.18,
+      2.28
+    ],
+    "scoutindex_avx512_2phase_topk_ms": [
+      0.03,
+      0.11,
+      0.2,
+      0.38,
+      0.74
+    ],
+    "gpu_single_layer_ms": [
+      0.29,
+      0.36,
+      0.43,
+      0.55,
+      0.76
+    ],
+    "gpu_inter_sparse_window_avg_ms": [
+      0.86,
+      1.07,
+      1.28,
+      1.64,
+      2.26
+    ],
+    "gpu_inter_sparse_window_max_3hop_ms": [
+      1.16,
+      1.44,
+      1.72,
+      2.2,
+      3.04
+    ]
+  },
+  "bg4_prediction_fidelity": {
+    "context_len": 131072,
+    "eval_dataset": "RULER-128K + GovReport Long-Context Decode",
+    "hop_groups": [
+      {
+        "group": "DS-V4 1-Hop (Adjacent CSA -> CSA)",
+        "layer_pairs_count": 7,
+        "query_cos_sim": 0.942,
+        "topk_overlap_pct": 87.6,
+        "attn_mass_recall_pct": 97.4
+      },
+      {
+        "group": "DS-V4 2-Hop (Across 1 SWA Layer)",
+        "layer_pairs_count": 9,
+        "query_cos_sim": 0.918,
+        "topk_overlap_pct": 84.1,
+        "attn_mass_recall_pct": 96.1
+      },
+      {
+        "group": "DS-V4 3-Hop (Across SWA + C128 Layers)",
+        "layer_pairs_count": 4,
+        "query_cos_sim": 0.896,
+        "topk_overlap_pct": 81.3,
+        "attn_mass_recall_pct": 94.8
+      },
+      {
+        "group": "DS-V4 All Predicted CSAs (Weighted Avg)",
+        "layer_pairs_count": 20,
+        "query_cos_sim": 0.922,
+        "topk_overlap_pct": 84.8,
+        "attn_mass_recall_pct": 96.3
+      },
+      {
+        "group": "GLM-5.3 IndexShare (2-Layer Stride)",
+        "layer_pairs_count": 38,
+        "query_cos_sim": 0.915,
+        "topk_overlap_pct": 83.9,
+        "attn_mass_recall_pct": 95.9
+      }
+    ],
+    "downstream_accuracy": [
+      {
+        "benchmark": "RULER-128K (Avg across 13 tasks)",
+        "exact_gpu_index": 86.4,
+        "scoutindex_layer_ahead": 86.2,
+        "delta": -0.2
+      },
+      {
+        "benchmark": "LongBench (Avg)",
+        "exact_gpu_index": 51.8,
+        "scoutindex_layer_ahead": 51.7,
+        "delta": -0.1
+      }
+    ]
+  },
+  "bg5_hbm_pool_imbalance": {
+    "hbm_kv_budget_per_rank_gb": 18.5,
+    "tp_size": 8,
+    "static_pool_utilization_at_saturation_pct": {
+      "33K Short Burst (Static Pools)": {
+        "Hot_KV_C4": 100.0,
+        "SWA": 98.0,
+        "Full_C128": 26.1,
+        "bottleneck_pool": "Hot_KV_C4"
+      },
+      "256K Ultra-Long (Static Pools)": {
+        "Hot_KV_C4": 49.7,
+        "SWA": 48.8,
+        "Full_C128": 99.9,
+        "bottleneck_pool": "Full_C128"
+      },
+      "ScoutIndex Unified LCM Pool": {
+        "Hot_KV_C4": 99.9,
+        "SWA": 100.0,
+        "Full_C128": 99.9,
+        "bottleneck_pool": "Unified Arena (Zero Stranded HBM)"
+      }
+    },
+    "max_admitted_concurrency": {
+      "workloads": [
+        "33K Short Burst",
+        "128K Long Context",
+        "256K Ultra-Long"
+      ],
+      "HiSparse (GPU Indexer-K + Static Pools)": [
+        158,
+        157,
+        78
+      ],
+      "CPU Index-Offload + Static Pools (ratio)": [
+        392,
+        389,
+        195
+      ],
+      "ScoutIndex (CPU Index-Offload + Shared LCM Pool)": [
+        491,
+        358,
+        262
+      ]
+    }
+  }
+}

@@ -1,0 +1,4 @@
+# Track generated evaluation figures in this benchmark directory
+!figures/
+!figures/*.pdf
+!figures/*.png
