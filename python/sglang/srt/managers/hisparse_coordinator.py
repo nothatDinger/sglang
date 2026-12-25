@@ -638,23 +638,37 @@ class HiSparseCoordinator:
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
+                decoupled_host_tokens = getattr(
+                    self.mem_pool_device, "hisparse_host_tokens", None
+                )
                 self.mem_pool_host = MLATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
                     ].buffer_info,
-                    device_capacity_tokens=self.mem_pool_device.size
-                    if self.mem_pool_device.host_capacity_tokens is None
-                    else self.mem_pool_device.host_capacity_tokens,
+                    device_capacity_tokens=(
+                        decoupled_host_tokens
+                        if decoupled_host_tokens is not None
+                        else (
+                            self.mem_pool_device.size
+                            if self.mem_pool_device.host_capacity_tokens is None
+                            else self.mem_pool_device.host_capacity_tokens
+                        )
+                    ),
                     start_layer=self.mem_pool_device.start_layer,
                     end_layer=self.mem_pool_device.end_layer,
                     target_layer_num=self.mem_pool_device.layer_num,
-                    host_to_device_ratio=host_to_device_ratio,
+                    host_to_device_ratio=(
+                        1 if decoupled_host_tokens is not None else host_to_device_ratio
+                    ),
                     host_size=0,
                     page_size=self.mem_pool_device.page_size,
                     layout="layer_first",
                     override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
                 )
                 self.item_size_bytes = self.mem_pool_host.token_stride_size
+        glm_cache = getattr(self.mem_pool_device, "glm_index_cache", None)
+        if glm_cache is not None:
+            glm_cache.coordinator_ref = weakref.ref(self)
         self.page_size = self.mem_pool_device.page_size
         # Model layer id -> layer index of the dense full pool; None when the
         # attention callers already pass pool layer indices.
@@ -776,25 +790,41 @@ class HiSparseCoordinator:
         from sglang.srt.layers.attention.dsv4.decode_config import c4_prefetch_mode
 
         self.c4_prefetch_stream = None
-        self.c4_prefetch_mode = c4_prefetch_mode() if self.is_dsv4_hisparse else "off"
+        self._c4_prefetch_group_ids = None
+        is_glm_offload = bool(getattr(self.mem_pool_device, "offload_index_k", False))
+        raw_prefetch_mode = (
+            c4_prefetch_mode() if (self.is_dsv4_hisparse or is_glm_offload) else "off"
+        )
+        if raw_prefetch_mode == "delta" and not self.is_dsv4_hisparse:
+            raw_prefetch_mode = "oneshot"
+        self.c4_prefetch_mode = raw_prefetch_mode
         if (
             self.c4_prefetch_mode != "off"
             and is_cuda()
             and not _is_hip
             and not self.skip_io
             and not self.enable_prefetch
-            and getattr(kvcache, "offload_c4_indexer", False)
+            and (getattr(kvcache, "offload_c4_indexer", False) or is_glm_offload)
             and envs.SGLANG_INDEX_LAYER_AHEAD.get()
             and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
             and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
         ):
             # Keep speculative IDs/slots separate from live attention. In
             # delta mode the HCA fork and CSA join serialize scratch reuse.
-            logger.info("HiSparse C4 KV prefetch mode=%s", self.c4_prefetch_mode)
+            logger.info("HiSparse KV prefetch mode=%s", self.c4_prefetch_mode)
             self.c4_prefetch_stream = device_module.Stream(device=device)
             self._c4_prefetch_ids = torch.empty_like(self.raw_indices_buffer)
             self._c4_prefetch_locs = torch.empty_like(self.raw_indices_buffer)
             self._c4_prefetch_count = torch.empty_like(self.num_real_reqs)
+            index_kpool = int(getattr(self.mem_pool_device, "index_kpool", 1) or 1)
+            if index_kpool > 1:
+                group_topk = (self.top_k - (index_kpool - 1)) // index_kpool
+                self._c4_prefetch_group_ids = torch.full(
+                    (max_num_req_slots, group_topk),
+                    -1,
+                    dtype=torch.int32,
+                    device=device,
+                )
             if self.c4_prefetch_mode == "delta":
                 from sglang.kernels.ops.kvcache.c4_delta import C4DeltaWorkspace
 
@@ -1604,7 +1634,7 @@ class HiSparseCoordinator:
         q_ready: torch.Event | None,
         delta: C4DeltaPlan | None = None,
     ) -> torch.Event | None:
-        """Warm only this rank's rows of the next CSA's private attention KV.
+        """Warm only this rank's rows of the next CSA/DSA layer's attention KV.
 
         The regular swap after merge + TP gather remains authoritative. It
         resolves the reserved newest slot and fills misses from other ranks.
@@ -1613,41 +1643,89 @@ class HiSparseCoordinator:
 
         stream = self.c4_prefetch_stream
         n = rows.stop - rows.start
+        index_kpool = int(getattr(self.mem_pool_device, "index_kpool", 1) or 1)
+        expected_hist_cols = (
+            (self.top_k - (index_kpool - 1)) // index_kpool
+            if index_kpool > 1
+            else self.top_k
+        )
         if (
             stream is None
             or n <= 0
             or rows.stop > req_pool_indices.numel()
             or rows.stop > compressed_seq_lens.numel()
-            or hist_indices.shape[1] != self.top_k
+            or hist_indices.shape[1] != expected_hist_cols
         ):
             return None
         if self._pool_layer_index is not None:
             layer_id = self._pool_layer_index[layer_id]
-        # P2 forks after HCA attention and tests the CPU publication once.
+        # P2 forks after HCA/KDA attention and tests the CPU publication once.
         # Waiting on the D2H event here would defeat that nonblocking check.
         one_shot = getattr(self, "c4_prefetch_mode", "legacy") in ("oneshot", "delta")
+        hot_size = (
+            (self.device_buffer_size - (index_kpool - 1)) // index_kpool
+            if index_kpool > 1
+            else self.device_buffer_size
+        )
+        seq_lens_local = compressed_seq_lens.reshape(-1)[rows]
         stream.wait_stream(device_module.current_stream())
         if q_ready is not None and not one_shot:
             stream.wait_event(q_ready)
         with device_module.stream(stream):
-            ids = self._c4_prefetch_ids[:n]
-            c4_stage_prefetch(
-                step_ctrl,
-                mailbox_sync,
-                hist_indices[:n],
-                dirty_meta[:n],
-                self.num_real_reqs,
-                self._c4_prefetch_count,
-                ids,
-                slot_idx,
-                rows.start,
-                self.device_buffer_size,
-                one_shot=one_shot,
-                clean_only=one_shot and delta is None,
-            )
+            if index_kpool > 1:
+                from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+                    append_kpool_tail_to_topk,
+                    expand_pooled_groups_to_topk,
+                )
+
+                assert self._c4_prefetch_group_ids is not None
+                group_ids = self._c4_prefetch_group_ids[:n]
+                c4_stage_prefetch(
+                    step_ctrl,
+                    mailbox_sync,
+                    hist_indices[:n],
+                    dirty_meta[:n],
+                    self.num_real_reqs,
+                    self._c4_prefetch_count,
+                    group_ids,
+                    slot_idx,
+                    rows.start,
+                    hot_size,
+                    one_shot=one_shot,
+                    clean_only=one_shot and delta is None,
+                )
+                expanded = expand_pooled_groups_to_topk(
+                    group_ids,
+                    group_ids >= 0,
+                    expected_hist_cols * index_kpool,
+                    index_kpool,
+                )
+                eligible_lens = torch.where(group_ids[:, 0] >= 0, seq_lens_local, 0)
+                ids = append_kpool_tail_to_topk(
+                    expanded,
+                    eligible_lens,
+                    eligible_lens // index_kpool,
+                    index_kpool,
+                )
+            else:
+                ids = self._c4_prefetch_ids[:n]
+                c4_stage_prefetch(
+                    step_ctrl,
+                    mailbox_sync,
+                    hist_indices[:n],
+                    dirty_meta[:n],
+                    self.num_real_reqs,
+                    self._c4_prefetch_count,
+                    ids,
+                    slot_idx,
+                    rows.start,
+                    hot_size,
+                    one_shot=one_shot,
+                    clean_only=one_shot and delta is None,
+                )
             self._run_swap_in_kernel(
                 req_pool_indices[rows],
-                compressed_seq_lens.reshape(-1)[rows],
+                seq_lens_local,
                 ids,
                 layer_id,
                 prefetch=True,

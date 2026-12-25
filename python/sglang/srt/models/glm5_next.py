@@ -1068,6 +1068,10 @@ class Glm5NextDecoderLayer(nn.Module):
         get_attn_tp_context().clear_attn_inputs()
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        if self.is_linear_attn and forward_batch.forward_mode.is_decode():
+            prediction = getattr(forward_batch, "index_prediction", None)
+            if prediction is not None:
+                prediction.prefetch_after_hca(self.layer_id)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, Glm5NextMLP):

@@ -107,6 +107,9 @@ class MemoryPoolConfig:
     # shared mode the *_max_total_num_tokens fields are address spans.
     hisparse_blocks: tuple[int, int, int] | None = None
 
+    # Decoupled logical host token capacity for request-sized HiSparse pools.
+    hisparse_host_tokens: Optional[int] = None
+
     def __post_init__(self):
         if self.max_total_num_tokens <= 0:
             msg = "Not enough memory. Please try to increase --mem-fraction-static."
@@ -746,10 +749,25 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     ) -> int:
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
-        if not kvc.is_draft_worker and use_glm_index_offload(
+        glm_index_offload = not kvc.is_draft_worker and use_glm_index_offload(
             kvc.model_config.hf_config, kvc.server_args
-        ):
-            return 0
+        )
+        if glm_index_offload:
+            device = getattr(kvc, "device", None) or getattr(
+                kvc.server_args, "device", "cpu"
+            )
+            if not use_first_csa_gpu(device):
+                return 0
+            layer_ids = (
+                _get_dsa_cache_layer_ids(kvc, num_layers)
+                if hasattr(kvc, "layer_info")
+                else range(num_layers)
+            )
+            if not any(
+                not dsa_layer_skips_topk(kvc.model_config.hf_config, layer_id)
+                for layer_id in layer_ids
+            ):
+                return 0
         index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
         indexer_size_per_token = ceil_div(
             DSATokenToKVPool.index_bytes_per_token_for(
@@ -806,7 +824,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             _should_elide_dsa_index_k,
         )
 
-        if (
+        if glm_index_offload:
+            num_indexer_layers = 1
+        elif (
             allocate_all_layers
             or kvc.server_args.enable_hisparse
             or not _should_elide_dsa_index_k(is_draft_worker=kvc.is_draft_worker)

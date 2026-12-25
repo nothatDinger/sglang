@@ -872,12 +872,24 @@ class CPUDecodeIndexer:
             # in the GPU segment that consumes the host TopK.
             shard.gather_into(out, local)
 
-    def prefetch_next_csa(self, batch, coordinator, lengths: torch.Tensor) -> None:
+    def prefetch_next_csa(
+        self,
+        batch,
+        coordinator,
+        lengths: torch.Tensor,
+        *,
+        source_layer_id: int | None = None,
+    ) -> None:
         prediction = batch.index_prediction
         ws = self._in_graph_ws
         assert ws is not None and prediction.mailbox_slot is not None
         slot = prediction.mailbox_slot
-        layer = self._in_graph_pool.layer_mapping[prediction.layer_id]
+        layer_mapping = getattr(self._in_graph_pool, "layer_mapping", None)
+        swap_layer_id = (
+            layer_mapping[prediction.layer_id].compress_layer_id
+            if layer_mapping is not None
+            else prediction.layer_id
+        )
         mode = getattr(coordinator, "c4_prefetch_mode", "legacy")
         delta = None
         if mode == "delta":
@@ -889,7 +901,7 @@ class CPUDecodeIndexer:
             coordinator.prefetch_c4_history,
             req_pool_indices=batch.req_pool_indices,
             compressed_seq_lens=lengths,
-            layer_id=layer.compress_layer_id,
+            layer_id=swap_layer_id,
             rows=self.row_slice,
             step_ctrl=ws.step_ctrl_dev,
             mailbox_sync=ws.mailbox_sync_dev,
@@ -899,9 +911,12 @@ class CPUDecodeIndexer:
             q_ready=prediction.d2h_done,
             delta=delta,
         )
-        if mode in ("oneshot", "delta"):
-            # Capture the HCA fork once, with no Python callback on replay.
-            # No matching HCA (or an empty shard) means a normal full swap.
+        has_intervening_layer = (
+            source_layer_id is None or prediction.layer_id > source_layer_id + 1
+        )
+        if mode in ("oneshot", "delta") and has_intervening_layer:
+            # Capture the HCA/KDA fork once, with no Python callback on replay.
+            # No matching intervening layer (or an empty shard) means a normal full swap.
             prediction.deferred_prefetch = launch
             prediction.kv_delta = delta
         else:

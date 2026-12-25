@@ -510,6 +510,8 @@ def use_glm_index_offload(config, args) -> bool:
             or "glm-5.3" in checkpoint
             or "glm5.3" in checkpoint
         )
+    disagg_mode = getattr(args, "disaggregation_mode", "null")
+    disagg_backend = getattr(args, "disaggregation_transfer_backend", "mooncake")
     return (
         requested
         and str(getattr(args, "device", "")).partition(":")[0] == "cuda"
@@ -520,7 +522,13 @@ def use_glm_index_offload(config, args) -> bool:
         and not getattr(args, "enable_dsa_fp4_indexer", False)
         and str(getattr(args, "speculative_algorithm", None) or "NONE").upper()
         == "NONE"
-        and getattr(args, "disaggregation_mode", "null") in (None, "null")
+        and (
+            disagg_mode in (None, "null")
+            or (
+                disagg_mode == "decode"
+                and str(disagg_backend or "mooncake").lower() in ("mooncake", "fake")
+            )
+        )
         and not getattr(args, "enable_prefill_cp", False)
         and getattr(args, "attn_cp_size", 1) == 1
         and getattr(args, "dcp_size", 1) == 1

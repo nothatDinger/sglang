@@ -1677,16 +1677,19 @@ class IndexerKPool(MultiPlatformOp):
             cache is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
-            with cache.prefill_layer(pool, layer_id, forward_batch):
-                return self._forward_cuda_impl(
-                    x,
-                    q_lora,
-                    positions,
-                    forward_batch,
-                    layer_id,
-                    return_indices,
-                    cache=cache,
-                )
+            if cache.is_gpu_layer(pool, layer_id):
+                cache = None
+            else:
+                with cache.prefill_layer(pool, layer_id, forward_batch):
+                    return self._forward_cuda_impl(
+                        x,
+                        q_lora,
+                        positions,
+                        forward_batch,
+                        layer_id,
+                        return_indices,
+                        cache=cache,
+                    )
         if (
             use_cuda_graph
             and is_in_breakable_cuda_graph()
@@ -1800,11 +1803,61 @@ class IndexerKPool(MultiPlatformOp):
             )
 
         if cache is not None and mode.is_decode():
+            pool = get_token_to_kv_pool()
+            if cache.is_gpu_layer(pool, layer_id):
+                query, key, gate_score, head_weights = self._get_q_k_bf16(
+                    q_lora, x, positions, False, forward_batch
+                )
+                gpu_first_state = "none"
+                if return_indices:
+                    q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                    weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                    gpu_first_state = cache.begin_gpu_first_decode(
+                        pool,
+                        self,
+                        forward_batch,
+                        metadata,
+                        x,
+                        positions,
+                        q_fp8,
+                        weights,
+                    )
+                rows = min(
+                    key.size(0),
+                    forward_batch.out_cache_loc.numel(),
+                    forward_batch.seq_lens.numel(),
+                    forward_batch.req_pool_indices.numel(),
+                )
+                self._compress_write(
+                    x[:rows],
+                    key[:rows],
+                    forward_batch.seq_lens[:rows] - 1,
+                    forward_batch,
+                    layer_id,
+                    metadata,
+                    gate_score=gate_score[:rows] if gate_score is not None else None,
+                )
+                if not return_indices:
+                    return None
+                weights_3d = weights.unsqueeze(-1) if weights.ndim == 2 else weights
+                result = self._get_topk_paged(
+                    forward_batch, layer_id, q_fp8, weights_3d, metadata
+                )
+                cache.end_gpu_first_decode(
+                    pool,
+                    self,
+                    forward_batch,
+                    x,
+                    positions,
+                    (q_fp8.size(0), self.index_topk // self.index_kpool),
+                    gpu_first_state,
+                )
+                return result
+
             from sglang.srt.layers.attention.dsv4.cpu_indexer import IndexPrediction
 
-            # Submit Q to the CPU before enqueueing the update of this step's
-            # group and tail. The CPU reads stable pages while the writer runs.
             prediction = IndexPrediction.take(forward_batch, layer_id)
+            q_fp8 = weights = None
             if prediction is not None:
                 q_fp8, weights = prediction.operands
                 key = self._get_k_bf16(x, positions)
@@ -1815,16 +1868,7 @@ class IndexerKPool(MultiPlatformOp):
                 if return_indices:
                     q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
                     weights = self._resolve_head_gate_weights(x, q_scale, None)
-            if return_indices:
-                out, lengths = cache.stage_decode(
-                    get_token_to_kv_pool(),
-                    self,
-                    forward_batch,
-                    metadata,
-                    q_fp8,
-                    weights,
-                    prediction,
-                )
+
             # M-RoPE coordinates can have three axes. Group boundaries use
             # the request's logical token position, including graph padding.
             rows = min(
@@ -1833,21 +1877,30 @@ class IndexerKPool(MultiPlatformOp):
                 forward_batch.seq_lens.numel(),
                 forward_batch.req_pool_indices.numel(),
             )
-            self._compress_write(
-                x[:rows],
-                key[:rows],
-                forward_batch.seq_lens[:rows] - 1,
+
+            def _write_fn() -> None:
+                self._compress_write(
+                    x[:rows],
+                    key[:rows],
+                    forward_batch.seq_lens[:rows] - 1,
+                    forward_batch,
+                    layer_id,
+                    metadata,
+                )
+
+            return cache.decode_host_index(
+                pool,
+                self,
                 forward_batch,
-                layer_id,
                 metadata,
+                x,
+                positions,
+                q_fp8,
+                weights,
+                prediction,
+                _write_fn,
+                return_indices,
             )
-            if not return_indices:
-                return None
-            result = cache.finish_decode(forward_batch, out, lengths, prediction)
-            cache.predict_next(
-                get_token_to_kv_pool(), self, forward_batch, x, positions, out.shape
-            )
-            return result
 
         precompute_compress_gate = (
             self.index_kpool > 1

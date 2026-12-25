@@ -147,9 +147,14 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         kvcache: HiSparseDSATokenToKVPool | MiniMaxSparseKVPool,
         need_sort: bool,
         host_to_device_ratio: int = 2,
+        full_size: int | None = None,
     ):
         self._kvcache = kvcache
-        self._size_full = size * host_to_device_ratio
+        if full_size is None:
+            full_size = getattr(kvcache, "hisparse_host_tokens", None)
+        self._size_full = (
+            int(full_size) if full_size is not None else size * host_to_device_ratio
+        )
         self._size_hisparse = size
         self.compress_ratio = 1
         self.dtype = dtype

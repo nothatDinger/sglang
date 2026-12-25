@@ -2563,7 +2563,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     layer_id,
                     return_indices,
                 )
-            if forward_batch.forward_mode.is_extend_without_speculative():
+            if (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and not cache.is_gpu_layer(pool, layer_id)
+            ):
                 with cache.prefill_layer(pool, layer_id, forward_batch):
                     return self._forward_cuda_impl(
                         x,
@@ -2613,7 +2616,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         metadata = get_attn_backend().get_indexer_metadata(layer_id, fb)
         if metadata is None:
             return None
-        prediction = IndexPrediction.take(fb, layer_id)
+        gpu_first = cache.is_gpu_layer(pool, layer_id)
+        prediction = None if gpu_first else IndexPrediction.take(fb, layer_id)
+        q = weights = None
         if prediction is not None:
             q, weights = prediction.operands
         if self.use_dsa_indexer_fusion:
@@ -2624,31 +2629,69 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         elif prediction is not None:
             key = self._get_k_bf16(x, positions)
         else:
-            q, key, _ = self._get_q_k_bf16(q_lora, x, positions, False, fb)
+            q_bf16, key, _ = self._get_q_k_bf16(q_lora, x, positions, False, fb)
             if return_indices:
-                q, weights = self._quantize_host_query(q, x, act_quant)
-        if return_indices:
-            out, lengths = cache.stage_decode(
-                pool, self, fb, metadata, q, weights, prediction
-            )
+                q, weights = self._quantize_host_query(q_bf16, x, act_quant)
+
         loc = fb.out_cache_loc[: key.size(0)]
-        if self.use_dsa_indexer_fusion:
-            self._fused_k_prepare_and_store(
-                key[: loc.numel()],
-                positions[..., : loc.numel()],
+
+        def _write_fn() -> None:
+            if self.use_dsa_indexer_fusion:
+                self._fused_k_prepare_and_store(
+                    key[: loc.numel()],
+                    positions[..., : loc.numel()],
+                    fb,
+                    layer_id,
+                    act_quant,
+                    out_cache_loc=loc,
+                )
+            else:
+                self._store_index_k_cache(
+                    fb,
+                    layer_id,
+                    key[: loc.numel()],
+                    act_quant=act_quant,
+                    out_cache_loc=loc,
+                )
+
+        if gpu_first:
+            if not return_indices:
+                _write_fn()
+                return None
+            gpu_first_state = cache.begin_gpu_first_decode(
+                pool, self, fb, metadata, x, positions, q, weights
+            )
+            _write_fn()
+            weights_3d = weights.unsqueeze(-1) if weights.ndim == 2 else weights
+            result = self._get_topk_paged(fb, layer_id, q, weights_3d, metadata)
+            cache.end_gpu_first_decode(
+                pool,
+                self,
                 fb,
-                layer_id,
-                act_quant,
-                out_cache_loc=loc,
+                x,
+                positions,
+                (q.size(0), self.index_topk),
+                gpu_first_state,
             )
-        else:
-            self._store_index_k_cache(
-                fb, layer_id, key[: loc.numel()], act_quant=act_quant, out_cache_loc=loc
+            return maybe_capture_indexer_topk(
+                layer_id, _broadcast_indexer_topk_from_rank0(result)
             )
-        if not return_indices:
+
+        result = cache.decode_host_index(
+            pool,
+            self,
+            fb,
+            metadata,
+            x,
+            positions,
+            q,
+            weights,
+            prediction,
+            _write_fn,
+            return_indices,
+        )
+        if result is None:
             return None
-        result = cache.finish_decode(fb, out, lengths, prediction)
-        cache.predict_next(pool, self, fb, x, positions, out.shape)
         return maybe_capture_indexer_topk(
             layer_id, _broadcast_indexer_topk_from_rank0(result)
         )

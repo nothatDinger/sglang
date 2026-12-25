@@ -1978,6 +1978,7 @@ class KVCacheConfigurator:
                     mha_pool_class=mha_pool_class,
                     mla_pool_class=mla_pool_class,
                     dsa_pool_class=dsa_pool_class,
+                    hisparse_host_tokens=sizes.hisparse_host_tokens,
                 )
             else:
                 quant_method = self._build_mha_quant_method(
@@ -2901,6 +2902,7 @@ class KVCacheConfigurator:
         mha_pool_class: type,
         mla_pool_class: type,
         dsa_pool_class: type,
+        hisparse_host_tokens: Optional[int] = None,
     ) -> KVCache:
         full_attention_layer_ids = (
             [0]
@@ -2974,6 +2976,7 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+            extra_args["hisparse_host_tokens"] = hisparse_host_tokens
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )
@@ -3289,6 +3292,7 @@ class KVCacheConfigurator:
                             kvcache=token_to_kv_pool,
                             need_sort=need_sort,
                             host_to_device_ratio=hisparse_cfg.host_to_device_ratio,
+                            full_size=sizes.hisparse_host_tokens,
                         )
                     elif self.kv_shard_size > 1:
                         # Logical-page sharding: index space widened xN over
@@ -3426,8 +3430,16 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
+        from sglang.srt.model_executor.glm_hisparse_sizing import (
+            uses_glm_hisparse_auto_sizing,
+        )
+
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
-        if self.mambaish_config is not None and not get_memory().enable_unified_memory:
+        if (
+            self.mambaish_config is not None
+            and not get_memory().enable_unified_memory
+            and not uses_glm_hisparse_auto_sizing(self)
+        ):
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
 
@@ -3614,6 +3626,15 @@ class KVCacheConfigurator:
         optional ``cap_tokens`` clamp."""
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             return self._unified_config_from_budget(budget_bytes, cap_tokens=cap_tokens)
+        from sglang.srt.model_executor.glm_hisparse_sizing import (
+            solve_glm_hisparse_auto_config,
+            uses_glm_hisparse_auto_sizing,
+        )
+
+        if uses_glm_hisparse_auto_sizing(self):
+            return solve_glm_hisparse_auto_config(
+                self, budget_bytes, cap_tokens=cap_tokens
+            )
         # Local import avoids a pool_configurator import cycle.
         from sglang.srt.model_executor.pool_configurator import (
             create_memory_pool_configurator,

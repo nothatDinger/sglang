@@ -53,9 +53,16 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         offload_index_k: bool = False,
+        hisparse_host_tokens: Optional[int] = None,
     ):
         self.offload_index_k = offload_index_k
+        self.hisparse_host_tokens = hisparse_host_tokens
         self.glm_index_cache = None
+        resolved_index_buf_size = (
+            hisparse_host_tokens
+            if hisparse_host_tokens is not None
+            else size * host_to_device_ratio
+        )
         super().__init__(
             size=size,
             page_size=page_size,
@@ -69,7 +76,7 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
             kv_cache_dim=kv_cache_dim,
             start_layer=start_layer,
             end_layer=end_layer,
-            index_buf_size=size * host_to_device_ratio,
+            index_buf_size=resolved_index_buf_size,
             index_kpool=index_kpool,
             index_kpool_compress=index_kpool_compress,
             tail_extra_slots=tail_extra_slots,

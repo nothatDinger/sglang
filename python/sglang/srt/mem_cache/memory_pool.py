@@ -4315,6 +4315,7 @@ class HybridLinearKVPool(KVCache):
         use_fp4_indexer: bool = False,
         use_combined_kv_buffer: bool = False,
         offload_index_k: bool = False,
+        hisparse_host_tokens: Optional[int] = None,
     ):
         self.size = size
         self.dtype = dtype
@@ -4376,6 +4377,7 @@ class HybridLinearKVPool(KVCache):
                 else {
                     "host_to_device_ratio": host_to_device_ratio,
                     "offload_index_k": offload_index_k,
+                    "hisparse_host_tokens": hisparse_host_tokens,
                 }
             )
             self.full_kv_pool = DSAPoolClass(
@@ -4421,6 +4423,9 @@ class HybridLinearKVPool(KVCache):
             self.full_kv_pool.model_layer_ids = tuple(full_attention_layer_ids)
         self.glm_index_cache = getattr(self.full_kv_pool, "glm_index_cache", None)
         self.offload_index_k = self.glm_index_cache is not None
+        self.hisparse_host_tokens = getattr(
+            self.full_kv_pool, "hisparse_host_tokens", None
+        )
         self.full_attention_layer_id_mapping = {
             id: i for i, id in enumerate(full_attention_layer_ids)
         }
@@ -5978,6 +5983,14 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def get_kv_size_bytes(self):
         kv_size_bytes = super().get_kv_size_bytes()
         if getattr(self, "offload_index_k", False):
+            cache = getattr(self, "glm_index_cache", None)
+            gpu_slot = getattr(cache, "gpu_slot", None)
+            if gpu_slot is not None and 0 <= gpu_slot < len(
+                self.index_k_with_scale_buffer
+            ):
+                kv_size_bytes += get_tensor_size_bytes(
+                    self.index_k_with_scale_buffer[gpu_slot]
+                )
             return kv_size_bytes
         for index_k_cache in self.index_k_with_scale_buffer:
             kv_size_bytes += get_tensor_size_bytes(index_k_cache)
