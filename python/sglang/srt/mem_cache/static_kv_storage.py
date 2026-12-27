@@ -986,7 +986,10 @@ def _static_state_entries(
             )
         # Both components hold only this PP stage's layers, so publish global
         # layer ids for the peers to pair entries by.
-        if token_to_kv_pool.index_k_pool is not None:
+        if (
+            token_to_kv_pool.index_k_pool is not None
+            or getattr(token_to_kv_pool, "index_k_cache", None) is not None
+        ):
             dp, dl, il = token_to_kv_pool.get_index_k_state_buf_infos()
             add(
                 StateType.MINIMAX_INDEX_K,

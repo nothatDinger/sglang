@@ -181,6 +181,20 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         if self._msa_owns_decode and forward_batch.forward_mode.is_decode_or_idle():
             self._prepare_msa_decode_meta(forward_batch)
 
+        idx_cache = getattr(self.kv_pool, "index_k_cache", None)
+        if idx_cache is not None:
+            if forward_batch.forward_mode.is_decode() or (
+                in_capture and forward_batch.forward_mode.is_decode_or_idle()
+            ):
+                idx_cache.prepare_decode(forward_batch, self.req_to_token)
+            elif (
+                forward_batch.forward_mode.is_extend()
+                and not forward_batch.forward_mode.is_target_verify()
+            ):
+                idx_cache.prepare_extend(forward_batch, self.req_to_token)
+            else:
+                idx_cache.finish_extend()
+
     def _prepare_msa_decode_meta(self, forward_batch: ForwardBatch):
         """Refresh the persistent per-batch-size MSA decode plan + page table in place."""
         from sglang.srt.layers.attention.minimax_sparse_ops.msa import (
@@ -281,6 +295,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         idx_k: torch.Tensor,
         idx_v: Optional[torch.Tensor],
         out_quant: str = "",
+        **kwargs,
     ):
         if self._linear_verify and forward_batch.forward_mode.is_target_verify():
             return self._forward_linear_verify_funnel(
@@ -295,126 +310,147 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
                 idx_v=idx_v,
                 out_quant=out_quant,
             )
+        del kwargs
         disable_value = layer.layer_id in self.disable_value_layer_ids
-        if not self._should_skip_extend_kv_store(
-            forward_batch, layer.layer_id, save_kv_cache
-        ):
-            self.kv_pool.set_fused_kv_index_buffer(
-                layer,
-                forward_batch.out_cache_loc,
-                k,
-                v,
-                idx_k,
-                None if disable_value else idx_v,
-                layer.k_scale_float,
-                layer.v_scale_float,
-                layer.idx_k_scale_float,
-                layer.idx_v_scale_float,
+        idx_cache = getattr(self.kv_pool, "index_k_cache", None)
+        idx_req_to_token = idx_slot_ids = None
+        if idx_cache is not None and disable_value:
+            idx_req_to_token, idx_slot_ids = idx_cache.begin_extend_layer(
+                layer.layer_id
             )
-        k_cache, v_cache, idx_k_cache, idx_v_cache = self._get_layer_caches(
-            layer.layer_id, disable_value
-        )
+        try:
+            if not self._should_skip_extend_kv_store(
+                forward_batch, layer.layer_id, save_kv_cache
+            ):
+                self.kv_pool.set_fused_kv_index_buffer(
+                    layer,
+                    forward_batch.out_cache_loc,
+                    k,
+                    v,
+                    idx_k,
+                    None if disable_value else idx_v,
+                    layer.k_scale_float,
+                    layer.v_scale_float,
+                    layer.idx_k_scale_float,
+                    layer.idx_v_scale_float,
+                )
+            k_cache, v_cache, idx_k_cache, idx_v_cache = self._get_layer_caches(
+                layer.layer_id, disable_value
+            )
 
-        cached = self._prefill_seqblock_meta
-        if cached is None or cached[0] is not forward_batch:
-            cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(forward_batch)
-            from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
-                get_cu_seqblocks,
-            )
+            cached = self._prefill_seqblock_meta
+            if cached is None or cached[0] is not forward_batch:
+                cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(
+                    forward_batch
+                )
+                from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
+                    get_cu_seqblocks,
+                )
 
-            cu_seqblocks_q, max_seqblock_q, all_seqblock_q, _, _, _ = get_cu_seqblocks(
-                cu_seqlens,
-                self._max_seqlen_q,
-                self.block_size_q,
-                self.block_size_k,
-                forward_batch.extend_seq_lens_cpu,
-            )
-            cached = (
-                forward_batch,
+                cu_seqblocks_q, max_seqblock_q, all_seqblock_q, _, _, _ = (
+                    get_cu_seqblocks(
+                        cu_seqlens,
+                        self._max_seqlen_q,
+                        self.block_size_q,
+                        self.block_size_k,
+                        forward_batch.extend_seq_lens_cpu,
+                    )
+                )
+                cached = (
+                    forward_batch,
+                    cu_seqlens,
+                    seq_lens,
+                    prefix_lens,
+                    cu_seqblocks_q,
+                    max_seqblock_q,
+                    all_seqblock_q,
+                )
+                self._prefill_seqblock_meta = cached
+            (
+                _,
                 cu_seqlens,
                 seq_lens,
                 prefix_lens,
                 cu_seqblocks_q,
                 max_seqblock_q,
                 all_seqblock_q,
+            ) = cached
+
+            # DP attention pads q beyond real tokens; trim (CPU list avoids a sync).
+            if forward_batch.extend_seq_lens_cpu is not None:
+                actual_num_tokens = int(sum(forward_batch.extend_seq_lens_cpu))
+            else:
+                actual_num_tokens = int(cu_seqlens[-1].item())
+            original_num_tokens = q.shape[0]
+            if actual_num_tokens < original_num_tokens:
+                q = q[:actual_num_tokens]
+                idx_q = idx_q[:actual_num_tokens]
+
+            # fp8 attention GEMMs: quantize q/idx_q AFTER the KV store (which reads
+            # the bf16 k/v) and the DP trim.
+            if self.fp8_attn_gemm:
+                q = _quant_q_fp8(q, layer.q_scale_float)
+                idx_q = _quant_q_fp8(idx_q, layer.idx_q_scale_float)
+
+            from sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse import (
+                minimax_sparse_prefill,
             )
-            self._prefill_seqblock_meta = cached
-        (
-            _,
-            cu_seqlens,
-            seq_lens,
-            prefix_lens,
-            cu_seqblocks_q,
-            max_seqblock_q,
-            all_seqblock_q,
-        ) = cached
 
-        # DP attention pads q beyond real tokens; trim (CPU list avoids a sync).
-        if forward_batch.extend_seq_lens_cpu is not None:
-            actual_num_tokens = int(sum(forward_batch.extend_seq_lens_cpu))
-        else:
-            actual_num_tokens = int(cu_seqlens[-1].item())
-        original_num_tokens = q.shape[0]
-        if actual_num_tokens < original_num_tokens:
-            q = q[:actual_num_tokens]
-            idx_q = idx_q[:actual_num_tokens]
+            cached_topk_idx, want_topk, group = self._prepare_prefill_topk_reuse(
+                forward_batch, layer.layer_id, disable_value
+            )
 
-        # fp8 attention GEMMs: quantize q/idx_q AFTER the KV store (which reads
-        # the bf16 k/v) and the DP trim.
-        if self.fp8_attn_gemm:
-            q = _quant_q_fp8(q, layer.q_scale_float)
-            idx_q = _quant_q_fp8(idx_q, layer.idx_q_scale_float)
-
-        from sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse import (
-            minimax_sparse_prefill,
-        )
-
-        cached_topk_idx, want_topk, group = self._prepare_prefill_topk_reuse(
-            forward_batch, layer.layer_id, disable_value
-        )
-
-        result = minimax_sparse_prefill(
-            q,
-            k_cache,
-            v_cache,
-            None,
-            idx_q,
-            idx_k_cache,
-            idx_v_cache,
-            None,
-            self.req_to_token,
-            forward_batch.req_pool_indices,
-            cu_seqlens,
-            seq_lens,
-            prefix_lens,
-            self._max_seqlen_q,
-            self._max_seqlen_k,
-            self.block_size_q,
-            self.block_size_k,
-            self.topk_blocks,
-            self.init_blocks,
-            self.local_blocks,
-            score_type=self.score_type,
-            disable_index_value=disable_value,
-            use_msa=self.use_msa,
-            seqlens_cpu=forward_batch.extend_seq_lens_cpu,
-            seq_lens_cpu=forward_batch.seq_lens_cpu,
-            cu_seqblocks_q=cu_seqblocks_q,
-            max_seqblock_q=max_seqblock_q,
-            all_seqblock_q=all_seqblock_q,
-            q_scale=layer.q_scale_float,
-            k_scale=layer.k_scale_float,
-            v_scale=layer.v_scale_float,
-            idx_q_scale=layer.idx_q_scale_float,
-            idx_k_scale=layer.idx_k_scale_float,
-            idx_v_scale=layer.idx_v_scale_float,
-            page_size=self.page_size,
-            cached_topk_idx=cached_topk_idx,
-            return_topk_idx=want_topk,
-            loc_mapping=self._loc_mapping,
-            # A quantized O cannot take the DP padding rows appended below.
-            out_quant=(out_quant if actual_num_tokens == original_num_tokens else ""),
-        )
+            result = minimax_sparse_prefill(
+                q,
+                k_cache,
+                v_cache,
+                None,
+                idx_q,
+                idx_k_cache,
+                idx_v_cache,
+                None,
+                self.req_to_token,
+                forward_batch.req_pool_indices,
+                cu_seqlens,
+                seq_lens,
+                prefix_lens,
+                self._max_seqlen_q,
+                self._max_seqlen_k,
+                self.block_size_q,
+                self.block_size_k,
+                self.topk_blocks,
+                self.init_blocks,
+                self.local_blocks,
+                score_type=self.score_type,
+                disable_index_value=disable_value,
+                use_msa=self.use_msa,
+                seqlens_cpu=forward_batch.extend_seq_lens_cpu,
+                seq_lens_cpu=forward_batch.seq_lens_cpu,
+                cu_seqblocks_q=cu_seqblocks_q,
+                max_seqblock_q=max_seqblock_q,
+                all_seqblock_q=all_seqblock_q,
+                q_scale=layer.q_scale_float,
+                k_scale=layer.k_scale_float,
+                v_scale=layer.v_scale_float,
+                idx_q_scale=layer.idx_q_scale_float,
+                idx_k_scale=layer.idx_k_scale_float,
+                idx_v_scale=layer.idx_v_scale_float,
+                page_size=self.page_size,
+                cached_topk_idx=cached_topk_idx,
+                return_topk_idx=want_topk,
+                loc_mapping=self._loc_mapping,
+                # A quantized O cannot take the DP padding rows appended below.
+                out_quant=(
+                    out_quant if actual_num_tokens == original_num_tokens else ""
+                ),
+                idx_req_to_token=idx_req_to_token,
+                idx_slot_ids=idx_slot_ids,
+            )
+        finally:
+            if idx_cache is not None and disable_value:
+                idx_cache.end_extend_layer(layer.layer_id)
+                if layer.layer_id == idx_cache.model_layer_ids[-1]:
+                    idx_cache.finish_extend()
         if want_topk:
             idx_o, o, reduced_topk_idx = result
             self._store_prefill_topk_reuse(group, reduced_topk_idx)
@@ -504,6 +540,9 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         idx_k: torch.Tensor,
         idx_v: Optional[torch.Tensor],
         out_quant: str = "",  # o_proj's fp8_input_quant_format: O may come back as (fp8, scale)
+        owner_attn=None,
+        attn_input=None,
+        positions: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         del save_kv_cache
@@ -567,6 +606,29 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             disable_value,
             attn_fn is not None,
         )
+
+        idx_cache = getattr(self.kv_pool, "index_k_cache", None)
+        if (
+            idx_cache is not None
+            and _cached_topk is None
+            and disable_value
+            and attn_fn is None
+            and forward_batch.forward_mode.is_decode()
+        ):
+            _cached_topk = idx_cache.decode_topk(
+                forward_batch=forward_batch,
+                layer=layer,
+                idx_q=idx_q,
+                block_size=self.block_size_k,
+                topk_blocks=self.topk_blocks,
+                init_blocks=self.init_blocks,
+                local_blocks=self.local_blocks,
+                score_type=self.score_type,
+                fp8_attn_gemm=self.fp8_attn_gemm,
+                owner_attn=owner_attn,
+                attn_input=attn_input,
+                positions=positions,
+            )
 
         hisparse_swap_in_fn = None
         if self.hisparse_coordinator is not None:

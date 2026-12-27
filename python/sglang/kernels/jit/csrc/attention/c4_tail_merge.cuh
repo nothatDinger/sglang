@@ -651,7 +651,126 @@ __global__ void __launch_bounds__(256) c4_tail_merge_kernel(const __grid_constan
   }
 }
 
+__global__ void __launch_bounds__(256) c4_wait_and_copy_clean_kernel(
+    const uint64_t* step_ctrl,
+    uint64_t* mailbox_sync,
+    const int32_t* hist_indices,
+    const int32_t* dirty_meta,
+    int32_t* out_indices,
+    int64_t sync_stride,
+    int64_t dirty_stride,
+    int32_t slot_idx,
+    uint32_t topk) {
+  using namespace device::c4_mailbox;
+  constexpr uint32_t kBlockThreads = 256;
+  __shared__ uint64_t s_sample;
+  __shared__ int32_t s_length;
+
+  const uint32_t lr = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  uint64_t* sync = mailbox_sync + static_cast<int64_t>(slot_idx) * sync_stride;
+
+  if (tid == 0) {
+    const uint64_t sample = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kSampleActiveIdx]);
+    const uint64_t has_scored = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kHasScoredRowsIdx]);
+    const uint64_t seq = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kStepSeqIdx]);
+    s_sample = sample;
+    if (sample != 0 && lr == 0) {
+      sync[c4_mailbox_layout::kWaitEnterTimerIdx] = globaltimer_ns();
+    }
+    if (has_scored != 0) {
+      while (ld_acquire_sys_u64(&sync[c4_mailbox_layout::kTopkReadyIdx]) < seq) {
+        if (ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kAbortFlagIdx]) != 0) {
+          break;
+        }
+        nanosleep_short();
+      }
+    }
+    if (sample != 0 && lr == 0) {
+      sync[c4_mailbox_layout::kWaitExitTimerIdx] = globaltimer_ns();
+    }
+    s_length = ld_cv_i32(dirty_meta + static_cast<int64_t>(lr) * dirty_stride);
+  }
+  __syncthreads();
+
+  const int32_t length = s_length;
+  int32_t* dst = out_indices + static_cast<int64_t>(lr) * topk;
+  if (length <= static_cast<int32_t>(topk)) {
+    for (uint32_t j = tid; j < topk; j += kBlockThreads) {
+      dst[j] = (static_cast<int32_t>(j) < length) ? static_cast<int32_t>(j) : -1;
+    }
+  } else {
+    const int32_t* src = hist_indices + static_cast<int64_t>(lr) * topk;
+    if ((topk & 3u) == 0u && ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
+      int4* dst4 = reinterpret_cast<int4*>(dst);
+      const uint32_t vec_k = topk >> 2;
+      for (uint32_t j4 = tid; j4 < vec_k; j4 += kBlockThreads) {
+        dst4[j4] = ld_cv_v4_i32(src + (j4 << 2));
+      }
+    } else {
+      for (uint32_t j = tid; j < topk; j += kBlockThreads) {
+        dst[j] = ld_cv_i32(&src[j]);
+      }
+    }
+  }
+
+  if (s_sample != 0) {
+    __syncthreads();
+    if (tid == 0) {
+      auto* counter = reinterpret_cast<unsigned long long*>(&sync[c4_mailbox_layout::kCtaDoneIdx]);
+      const unsigned long long grid = static_cast<unsigned long long>(gridDim.x);
+      if ((atomicAdd(counter, 1ULL) + 1ULL) % grid == 0ULL) {
+        st_release_sys_u64(&sync[c4_mailbox_layout::kMergeDoneTimerIdx], globaltimer_ns());
+      }
+    }
+  }
+}
+
 struct C4MailboxOps {
+  static void wait_and_copy_clean(
+      const tvm::ffi::TensorView step_ctrl,
+      const tvm::ffi::TensorView mailbox_sync,
+      const tvm::ffi::TensorView hist_indices,
+      const tvm::ffi::TensorView dirty_meta,
+      const tvm::ffi::TensorView out_indices,
+      int32_t slot_idx) {
+    using namespace host;
+    auto L = SymbolicSize{"num_layers"};
+    auto S = SymbolicSize{"sync_qwords"};
+    auto R = SymbolicSize{"local_rows"};
+    auto K = SymbolicSize{"topk"};
+    auto M = SymbolicSize{"dirty_cols"};
+    auto device = SymbolicDevice{};
+
+    TensorMatcher({-1}).with_strides({1}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device).verify(step_ctrl);
+    TensorMatcher({L, S}).with_strides({-1, 1}).with_dtype<int64_t, uint64_t>().with_device(device).verify(
+        mailbox_sync);
+    TensorMatcher({R, K}).with_strides({K, 1}).with_dtype<int32_t>().with_device(device).verify(hist_indices);
+    TensorMatcher({R, M}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device).verify(dirty_meta);
+    TensorMatcher({R, K}).with_strides({K, 1}).with_dtype<int32_t>().with_device(device).verify(out_indices);
+
+    CHECK_HOST(step_ctrl.size(0) >= c4_mailbox_layout::kStepCtrlQwords);
+    CHECK_HOST(S.unwrap() >= c4_mailbox_layout::kMailboxSyncQwords);
+    CHECK_HOST(M.unwrap() >= c4_mailbox_layout::kDirtyHeaderInts);
+    CHECK_HOST(slot_idx >= 0 && slot_idx < L.unwrap());
+
+    const uint32_t local_rows = static_cast<uint32_t>(R.unwrap());
+    const uint32_t topk = static_cast<uint32_t>(K.unwrap());
+    if (local_rows == 0 || topk == 0) return;
+
+    LaunchKernel(local_rows, 256, device.unwrap())(
+        c4_wait_and_copy_clean_kernel,
+        static_cast<const uint64_t*>(step_ctrl.data_ptr()),
+        static_cast<uint64_t*>(mailbox_sync.data_ptr()),
+        static_cast<const int32_t*>(hist_indices.data_ptr()),
+        static_cast<const int32_t*>(dirty_meta.data_ptr()),
+        static_cast<int32_t*>(out_indices.data_ptr()),
+        mailbox_sync.stride(0),
+        dirty_meta.stride(0),
+        slot_idx,
+        topk);
+  }
+
   static void stage_prefetch(
       const tvm::ffi::TensorView step_ctrl,
       const tvm::ffi::TensorView mailbox_sync,

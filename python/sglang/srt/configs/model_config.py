@@ -597,6 +597,57 @@ def uses_minimax_m3_packed_nvfp4_kv(
     )
 
 
+def use_minimax_index_offload(config, args) -> bool:
+    """One decision for MiniMax HiSparse index-K host offload, GPU budgeting, and PD."""
+    if not getattr(args, "enable_hisparse", False):
+        return False
+    if not hasattr(config, "architectures") or not is_minimax_sparse(config):
+        return False
+    if not envs.SGLANG_ENABLE_MINIMAX_INDEX_OFFLOAD.get():
+        return False
+    if str(getattr(args, "device", "")).partition(":")[0] != "cuda" or is_hip():
+        return False
+    spec_algo = getattr(args, "speculative_algorithm", None)
+    if str(spec_algo or "NONE").upper() != "NONE":
+        return False
+    if uses_minimax_m3_packed_nvfp4_kv(
+        getattr(args, "quantization", None),
+        speculative_algorithm=spec_algo,
+    ):
+        return False
+    sparse_cfg = _hf_attr(config, "sparse_attention_config")
+    if not isinstance(sparse_cfg, dict):
+        return False
+    if sparse_cfg.get("sparse_index_dim") != 128:
+        return False
+    _, sparse_layer_ids = get_minimax_sparse_layer_ids(sparse_cfg)
+    if not sparse_layer_ids:
+        return False
+    disable_value_ids = set(get_minimax_sparse_disable_value_layer_ids(sparse_cfg))
+    if not set(sparse_layer_ids).issubset(disable_value_ids):
+        return False
+    num_idx_heads = int(sparse_cfg.get("sparse_num_index_heads", 4))
+    attn_tp = getattr(args, "attn_tp_size", None)
+    if attn_tp is None:
+        attn_tp = getattr(args, "tp_size", 1)
+    if int(attn_tp or 1) < num_idx_heads:
+        return False
+    disagg_mode = getattr(args, "disaggregation_mode", "null") or "null"
+    transfer_backend = str(
+        getattr(args, "disaggregation_transfer_backend", "mooncake") or "mooncake"
+    ).lower()
+    disagg_ok = disagg_mode == "null" or (
+        disagg_mode == "decode" and transfer_backend in ("mooncake", "fake")
+    )
+    return (
+        disagg_ok
+        and not getattr(args, "enable_prefill_cp", False)
+        and getattr(args, "attn_cp_size", 1) == 1
+        and getattr(args, "dcp_size", 1) == 1
+        and not getattr(args, "enable_hierarchical_cache", False)
+    )
+
+
 # v2 checkpoints reuse the v1 arch name; the DASH training stage selects this arch.
 UNLIMITED_OCR_V2_ARCH = "UnlimitedOCRV2ForCausalLM"
 

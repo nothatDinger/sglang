@@ -107,6 +107,8 @@ def minimax_sparse_prefill(
     seq_lens_cpu: Optional[torch.Tensor] = None,
     # The o_proj's fp8_input_quant_format: Gluon may return O as (fp8, scale) for it.
     out_quant: str = "",
+    idx_req_to_token: Optional[torch.Tensor] = None,
+    idx_slot_ids: Optional[torch.Tensor] = None,
 ):
     """Run MiniMax-M3 sparse prefill.
 
@@ -146,8 +148,8 @@ def minimax_sparse_prefill(
             k_cache=idx_k_cache,
             v_cache=idx_v_cache,
             sink=idx_sink,
-            req_to_token=req_to_token,
-            slot_ids=slot_ids,
+            req_to_token=req_to_token if idx_req_to_token is None else idx_req_to_token,
+            slot_ids=slot_ids if idx_slot_ids is None else idx_slot_ids,
             cu_seqlens=cu_seqlens,
             seq_lens=seq_lens,
             prefix_lens=prefix_lens,

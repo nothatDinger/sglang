@@ -117,6 +117,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                 overrides["moe_runner_backend"] = "marlin"
             if is_attention_backend_not_set(cfg):
                 overrides["attention_backend"] = "fa3"
+            _maybe_apply_minimax_index_offload_graph(hf_config, cfg, overrides)
             return overrides
         if cfg.moe_runner_backend == "flashinfer_trtllm_routed":
             if cfg.moe_a2a_backend not in ("none", "megamoe"):
@@ -259,4 +260,25 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             )
         overrides["moe_runner_backend"] = "triton"
 
+    _maybe_apply_minimax_index_offload_graph(hf_config, cfg, overrides)
     return overrides
+
+
+def _maybe_apply_minimax_index_offload_graph(
+    hf_config: Any, cfg: Any, overrides: dict[str, Any]
+) -> None:
+    from sglang.srt.configs.model_config import use_minimax_index_offload
+
+    if not use_minimax_index_offload(hf_config, cfg):
+        return
+    from sglang.srt.model_executor.cuda_graph_config import (
+        Backend,
+        Phase,
+        with_phase,
+    )
+
+    graph = with_phase(cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED)
+    if graph.decode.backend != Backend.DISABLED:
+        graph = with_phase(graph, Phase.DECODE, backend=Backend.BREAKABLE)
+    overrides["cuda_graph_config"] = graph
+    logger.info("MiniMax HiSparse index K on host, GPU prefill and CPU decode TopK.")

@@ -2214,6 +2214,9 @@ class Envs:
     # Auto for GLM-5.3 checkpoints. An explicit value also identifies renamed
     # local checkpoints sharing GlmMoeDsaForCausalLM with earlier GLM models.
     SGLANG_GLM_INDEX_OFFLOAD = EnvBool(None)
+    # Offload MiniMax-M3 sparse index-K cache to pinned host RAM and score
+    # block top-k on CPU under HiSparse.
+    SGLANG_ENABLE_MINIMAX_INDEX_OFFLOAD = EnvBool(True)
     # Predict the next indexed layer's decode TopK from this layer's attention input.
     SGLANG_INDEX_LAYER_AHEAD = EnvBool(False)
     # Diagnostic control for predicted queries. All three modes stage the same Q

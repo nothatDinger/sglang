@@ -1185,9 +1185,476 @@ void cpu_tail_merge(const at::Tensor &hist_indices,
   }
 }
 
+inline float dot_f32_scalar(const float *q, const float *k) {
+  float acc = 0.0f;
+  for (int d = 0; d < kHeadDim; ++d)
+    acc += q[d] * k[d];
+  return acc;
+}
+
+inline float dot_bf16_scalar(const float *q, const uint16_t *k) {
+  float acc = 0.0f;
+  for (int d = 0; d < kHeadDim; ++d)
+    acc += q[d] * c4_mailbox::bf16_bits_to_f32(k[d]);
+  return acc;
+}
+
+inline float dot_fp16_scalar(const float *q, const at::Half *k) {
+  float acc = 0.0f;
+  for (int d = 0; d < kHeadDim; ++d)
+    acc += q[d] * static_cast<float>(k[d]);
+  return acc;
+}
+
+inline float dot_fp8_lut_scalar(const float *q, const uint8_t *k,
+                                const float *lut) {
+  float acc = 0.0f;
+  for (int d = 0; d < kHeadDim; ++d)
+    acc += q[d] * lut[k[d]];
+  return acc;
+}
+
+#ifdef SGLANG_INDEXER_AVX512
+__attribute__((target("avx512f"))) float dot_f32_avx512(const float *q,
+                                                        const float *k) {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  for (int d = 0; d < kHeadDim; d += 32) {
+    acc0 =
+        _mm512_fmadd_ps(_mm512_loadu_ps(q + d), _mm512_loadu_ps(k + d), acc0);
+    acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d + 16),
+                           _mm512_loadu_ps(k + d + 16), acc1);
+  }
+  return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+}
+
+__attribute__((target("avx512f"))) float dot_bf16_avx512(const float *q,
+                                                         const uint16_t *k) {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  for (int d = 0; d < kHeadDim; d += 32) {
+    const __m256i k0 =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(k + d));
+    const __m256i k1 =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(k + d + 16));
+    const __m512 kf0 =
+        _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(k0), 16));
+    const __m512 kf1 =
+        _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(k1), 16));
+    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d), kf0, acc0);
+    acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d + 16), kf1, acc1);
+  }
+  return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+}
+
+__attribute__((target("avx512f"))) float
+dot_fp8_lut_avx512(const float *q, const uint8_t *k, const float *lut) {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  for (int d = 0; d < kHeadDim; d += 32) {
+    const __m128i b0 =
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(k + d));
+    const __m128i b1 =
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(k + d + 16));
+    const __m512 kf0 = _mm512_i32gather_ps(_mm512_cvtepu8_epi32(b0), lut, 4);
+    const __m512 kf1 = _mm512_i32gather_ps(_mm512_cvtepu8_epi32(b1), lut, 4);
+    acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d), kf0, acc0);
+    acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d + 16), kf1, acc1);
+  }
+  return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+}
+#endif
+
+void unpack_block_queries(const at::Tensor &in_q, const float *lut,
+                          const std::vector<int64_t> &scored_rows,
+                          int64_t heads, float *q_buf, int workers,
+                          const AffinityPlan *affinity = nullptr) {
+  const int64_t n_rows = static_cast<int64_t>(scored_rows.size());
+  const int64_t total_heads = n_rows * heads;
+  if (total_heads <= 0)
+    return;
+  const bool par = workers > 1 && total_heads >= 64;
+  const auto st = in_q.scalar_type();
+  const int64_t elem_bytes = in_q.element_size();
+  const uint8_t *raw = static_cast<const uint8_t *>(in_q.const_data_ptr());
+
+#pragma omp parallel num_threads(workers) if (par)
+  {
+    apply_thread_affinity(affinity, omp_get_thread_num());
+#pragma omp for schedule(static)
+    for (int64_t rh = 0; rh < total_heads; ++rh) {
+      const int64_t lr = scored_rows[rh / heads];
+      const int64_t h = rh % heads;
+      const int64_t vec_idx = lr * heads + h;
+      float *dst = q_buf + vec_idx * kHeadDim;
+      if (elem_bytes == 1) {
+        const uint8_t *src = raw + vec_idx * kHeadDim;
+        for (int d = 0; d < kHeadDim; ++d)
+          dst[d] = lut[src[d]];
+      } else if (st == at::kBFloat16) {
+        const uint16_t *src =
+            reinterpret_cast<const uint16_t *>(raw) + vec_idx * kHeadDim;
+        for (int d = 0; d < kHeadDim; ++d)
+          dst[d] = c4_mailbox::bf16_bits_to_f32(src[d]);
+      } else if (st == at::kHalf) {
+        const at::Half *src =
+            reinterpret_cast<const at::Half *>(raw) + vec_idx * kHeadDim;
+        for (int d = 0; d < kHeadDim; ++d)
+          dst[d] = static_cast<float>(src[d]);
+      } else {
+        const float *src =
+            reinterpret_cast<const float *>(raw) + vec_idx * kHeadDim;
+        std::memcpy(dst, src, kHeadDim * sizeof(float));
+      }
+    }
+  }
+}
+
+HistRunMetrics score_minimax_blocks_raw(
+    const float *q_buf, const at::Tensor &keys, const at::Tensor &pages,
+    const int32_t *dirty_meta_base, int64_t dirty_stride, int64_t local_rows,
+    int64_t heads, int64_t block_size, int64_t topk, int64_t init_blocks,
+    int64_t local_blocks, float scale_log2e, bool score_lse, const float *lut,
+    int num_threads, bool use_avx512_topk, bool record_timing,
+    int32_t *out_indices, int64_t out_head_stride, int64_t out_row_stride,
+    std::vector<float> &scores_scratch,
+    const AffinityPlan *affinity = nullptr) {
+  HistRunMetrics metrics{};
+  TORCH_CHECK(keys.device().is_cpu() && keys.is_contiguous() &&
+                  keys.size(-1) == kHeadDim && keys.dim() >= 2,
+              "invalid MiniMax host index-K tensor");
+  int64_t num_pages = 0;
+  int64_t page_size = 0;
+  if (keys.dim() == 3 && keys.size(1) == 1) {
+    TORCH_CHECK(
+        block_size >= 1 && (keys.size(0) % block_size) == 0,
+        "3D MiniMax host index-K slots must be a multiple of block_size");
+    page_size = block_size;
+    num_pages = keys.size(0) / page_size;
+  } else {
+    num_pages = keys.size(0);
+    page_size = keys.numel() / (std::max<int64_t>(1, num_pages) * kHeadDim);
+  }
+  TORCH_CHECK(page_size >= 1 &&
+                  keys.numel() == num_pages * page_size * kHeadDim,
+              "MiniMax host index-K shape mismatch");
+  TORCH_CHECK(pages.device().is_cpu() && pages.scalar_type() == at::kInt &&
+                  pages.dim() == 2 && pages.size(0) >= local_rows,
+              "invalid MiniMax page_table");
+
+  const int64_t key_elem_bytes = keys.element_size();
+  const auto key_st = keys.scalar_type();
+  TORCH_CHECK(key_elem_bytes != 1 || lut != nullptr,
+              "FP8 MiniMax index-K requires 256-entry LUT");
+  TORCH_CHECK(key_elem_bytes == 1 || key_st == at::kBFloat16 ||
+                  key_st == at::kHalf || key_st == at::kFloat,
+              "unsupported MiniMax index-K dtype");
+
+  struct RowWork {
+    int64_t lr;
+    int64_t num_blocks;
+    int64_t seq_len;
+    int64_t score_offset;
+  };
+  std::vector<RowWork> active;
+  active.reserve(local_rows);
+  int64_t total_score_elems = 0;
+
+  for (int64_t lr = 0; lr < local_rows; ++lr) {
+    const int32_t *rmeta = dirty_meta_base + lr * dirty_stride;
+    const int64_t nb = std::max<int64_t>(0, rmeta[0]);
+    const int64_t sl = std::max<int64_t>(0, rmeta[2]);
+    if (nb <= topk) {
+      for (int64_t h = 0; h < heads; ++h) {
+        int32_t *dst = out_indices + h * out_head_stride + lr * out_row_stride;
+        for (int64_t j = 0; j < nb; ++j)
+          dst[j] = static_cast<int32_t>(j);
+        for (int64_t j = nb; j < topk; ++j)
+          dst[j] = -1;
+      }
+    } else {
+      const int64_t max_req_pages = (sl + page_size - 1) / page_size;
+      TORCH_CHECK(max_req_pages <= pages.size(1),
+                  "MiniMax CPU block scorer: seq_len ", sl,
+                  " exceeds page_table columns ", pages.size(1));
+      active.push_back({lr, nb, sl, total_score_elems});
+      total_score_elems += heads * nb;
+    }
+  }
+  if (active.empty())
+    return metrics;
+
+  if (static_cast<int64_t>(scores_scratch.size()) < 2 * total_score_elems)
+    scores_scratch.resize(static_cast<std::size_t>(2 * total_score_elems));
+  float *scores_base = scores_scratch.data();
+  float *topk_scratch = scores_base + total_score_elems;
+
+  // Build 2D chunks over (active_idx, head, block_range) so small-batch
+  // long-context requests saturate all assigned OpenMP workers.
+  constexpr int64_t kBlocksPerTask = 16;
+  struct BlockTask {
+    int64_t active_idx;
+    int64_t head;
+    int64_t b_begin;
+    int64_t b_end;
+  };
+  std::vector<BlockTask> tasks;
+  for (int64_t ai = 0; ai < static_cast<int64_t>(active.size()); ++ai) {
+    const int64_t nb = active[ai].num_blocks;
+    for (int64_t h = 0; h < heads; ++h) {
+      for (int64_t b0 = 0; b0 < nb; b0 += kBlocksPerTask) {
+        tasks.push_back(
+            {ai, h, b0, std::min<int64_t>(nb, b0 + kBlocksPerTask)});
+      }
+    }
+  }
+
+  const int workers =
+      std::max(1, std::min<int>(num_threads, static_cast<int>(tasks.size())));
+  const bool avx512 =
+#ifdef SGLANG_INDEXER_AVX512
+      __builtin_cpu_supports("avx512f");
+#else
+      false;
+#endif
+  const bool simd_topk = use_avx512_topk && c4_topk::supported();
+  const auto pt_acc = pages.accessor<int32_t, 2>();
+  const uint8_t *key_raw = static_cast<const uint8_t *>(keys.const_data_ptr());
+  const bool block_in_page = (page_size % block_size) == 0;
+  const int64_t blocks_per_page = block_in_page ? (page_size / block_size) : 0;
+
+  auto dot_slot = [&](const float *q_vec, int64_t slot_idx) -> float {
+    const int64_t elem_off = slot_idx * kHeadDim;
+#ifdef SGLANG_INDEXER_AVX512
+    if (avx512) {
+      if (key_elem_bytes == 1)
+        return dot_fp8_lut_avx512(q_vec, key_raw + elem_off, lut);
+      if (key_st == at::kBFloat16)
+        return dot_bf16_avx512(
+            q_vec, reinterpret_cast<const uint16_t *>(key_raw) + elem_off);
+      if (key_st == at::kFloat)
+        return dot_f32_avx512(q_vec, reinterpret_cast<const float *>(key_raw) +
+                                         elem_off);
+    }
+#endif
+    if (key_elem_bytes == 1)
+      return dot_fp8_lut_scalar(q_vec, key_raw + elem_off, lut);
+    if (key_st == at::kBFloat16)
+      return dot_bf16_scalar(
+          q_vec, reinterpret_cast<const uint16_t *>(key_raw) + elem_off);
+    if (key_st == at::kHalf)
+      return dot_fp16_scalar(
+          q_vec, reinterpret_cast<const at::Half *>(key_raw) + elem_off);
+    return dot_f32_scalar(q_vec,
+                          reinterpret_cast<const float *>(key_raw) + elem_off);
+  };
+
+  const int64_t total_selections = static_cast<int64_t>(active.size()) * heads;
+  std::vector<uint8_t> used_simd(static_cast<std::size_t>(total_selections), 0);
+
+  Clock::time_point t_score_start{}, t_select_start{};
+  if (record_timing)
+    t_score_start = Clock::now();
+
+#pragma omp parallel num_threads(workers) if (workers > 1)
+  {
+    apply_thread_affinity(affinity, omp_get_thread_num());
+    std::vector<float> qk_buf;
+    if (score_lse)
+      qk_buf.resize(static_cast<std::size_t>(block_size));
+
+#pragma omp for schedule(dynamic, 1)
+    for (int64_t ti = 0; ti < static_cast<int64_t>(tasks.size()); ++ti) {
+      const auto &task = tasks[ti];
+      const auto &rw = active[task.active_idx];
+      const float *q_vec = q_buf + (rw.lr * heads + task.head) * kHeadDim;
+      float *row_scores =
+          scores_base + rw.score_offset + task.head * rw.num_blocks;
+      const int64_t local_start =
+          std::max<int64_t>(0, rw.num_blocks - local_blocks);
+      const auto pt_row = pt_acc[rw.lr];
+
+      for (int64_t b = task.b_begin; b < task.b_end; ++b) {
+        if (b >= local_start && b < rw.num_blocks) {
+          row_scores[b] = 1e29f;
+          continue;
+        }
+        if (b < init_blocks) {
+          row_scores[b] = 1e30f;
+          continue;
+        }
+        const int64_t tok_base = b * block_size;
+        const int64_t valid_t =
+            std::min<int64_t>(block_size, rw.seq_len - tok_base);
+        if (valid_t <= 0) {
+          row_scores[b] = -std::numeric_limits<float>::infinity();
+          continue;
+        }
+        float sub_max = -std::numeric_limits<float>::infinity();
+        if (block_in_page) {
+          const int64_t page_idx = b / blocks_per_page;
+          const int64_t phys_page = pt_row[page_idx];
+          TORCH_CHECK(phys_page >= 0 && phys_page < num_pages,
+                      "MiniMax CPU block scorer: page out of bounds");
+          const int64_t base_slot =
+              phys_page * page_size + (b % blocks_per_page) * block_size;
+          for (int64_t t = 0; t < valid_t; ++t) {
+            const float qk = dot_slot(q_vec, base_slot + t) * scale_log2e;
+            if (score_lse)
+              qk_buf[t] = qk;
+            if (qk > sub_max)
+              sub_max = qk;
+          }
+        } else {
+          for (int64_t t = 0; t < valid_t; ++t) {
+            const int64_t pos = tok_base + t;
+            const int64_t phys_page = pt_row[pos / page_size];
+            TORCH_CHECK(phys_page >= 0 && phys_page < num_pages,
+                        "MiniMax CPU block scorer: page out of bounds");
+            const int64_t slot_idx = phys_page * page_size + (pos % page_size);
+            const float qk = dot_slot(q_vec, slot_idx) * scale_log2e;
+            if (score_lse)
+              qk_buf[t] = qk;
+            if (qk > sub_max)
+              sub_max = qk;
+          }
+        }
+        if (!score_lse) {
+          row_scores[b] = sub_max;
+        } else {
+          float sum_exp2 = 0.0f;
+          for (int64_t t = 0; t < valid_t; ++t)
+            sum_exp2 += std::exp2(qk_buf[t] - sub_max);
+          const float lse = sub_max + std::log2(sum_exp2);
+          row_scores[b] =
+              std::isnan(lse) ? -std::numeric_limits<float>::infinity() : lse;
+        }
+      }
+    }
+
+    if (record_timing) {
+#pragma omp single
+      {
+        t_select_start = Clock::now();
+      }
+    }
+
+#pragma omp for schedule(static)
+    for (int64_t si = 0; si < total_selections; ++si) {
+      const int64_t ai = si / heads;
+      const int64_t h = si % heads;
+      const auto &rw = active[ai];
+      const int64_t off = rw.score_offset + h * rw.num_blocks;
+      int32_t *dst_idx =
+          out_indices + h * out_head_stride + rw.lr * out_row_stride;
+      bool done = false;
+      if (simd_topk) {
+        done = c4_topk::select(scores_base + off, rw.num_blocks, topk,
+                               topk_scratch + off, dst_idx, nullptr, false);
+        if (done)
+          used_simd[si] = 1;
+      }
+      if (!done) {
+        c4_mailbox::portable_topk_with_scores(scores_base + off, rw.num_blocks,
+                                              topk, dst_idx, nullptr, false);
+        std::sort(dst_idx, dst_idx + topk);
+      }
+    }
+  }
+
+  for (uint8_t u : used_simd)
+    metrics.avx512_topk_rows += u;
+  metrics.batch_calls = 1;
+  metrics.batch_rows = static_cast<int64_t>(active.size());
+  if (record_timing) {
+    const auto t_end = Clock::now();
+    metrics.score_ms = std::chrono::duration<double, std::milli>(
+                           t_select_start - t_score_start)
+                           .count();
+    metrics.select_ms =
+        std::chrono::duration<double, std::milli>(t_end - t_select_start)
+            .count();
+  }
+  return metrics;
+}
+
+void minimax_block_topk(const at::Tensor &query, const at::Tensor &keys,
+                        const at::Tensor &pages, const at::Tensor &seq_lens,
+                        const at::Tensor &values, int64_t block_size,
+                        int64_t topk, int64_t init_blocks, int64_t local_blocks,
+                        double scale_log2e, bool score_lse, int num_threads,
+                        bool use_avx512_topk, at::Tensor &out_indices) {
+  TORCH_CHECK(
+      query.device().is_cpu() && query.is_contiguous() && query.dim() == 3 &&
+          query.size(2) == kHeadDim,
+      "minimax_block_topk requires contiguous CPU [rows, heads, 128] query");
+  TORCH_CHECK(values.device().is_cpu() && values.is_contiguous(),
+              "values LUT must be contiguous on CPU");
+  TORCH_CHECK(block_size > 0 && topk > 0, "invalid block_size or topk");
+  const int64_t rows = query.size(0);
+  const int64_t heads = query.size(1);
+  TORCH_CHECK(out_indices.device().is_cpu() &&
+                  out_indices.scalar_type() == at::kInt &&
+                  out_indices.is_contiguous(),
+              "out_indices must be contiguous CPU int32");
+  int64_t out_head_stride = 0;
+  int64_t out_row_stride = topk;
+  if (out_indices.dim() == 2) {
+    TORCH_CHECK(heads == 1 && out_indices.size(0) == rows &&
+                    out_indices.size(1) == topk,
+                "2D out_indices requires heads == 1 and shape [rows, topk]");
+  } else {
+    TORCH_CHECK(out_indices.dim() == 3 && out_indices.size(0) == heads &&
+                    out_indices.size(1) == rows && out_indices.size(2) == topk,
+                "3D out_indices requires shape [heads, rows, topk]");
+    out_head_stride = rows * topk;
+  }
+  if (rows == 0)
+    return;
+
+  auto dirty_meta =
+      at::empty({rows, c4_mailbox::kDirtyHeaderInts},
+                at::TensorOptions().dtype(at::kInt).device(at::kCPU));
+  c4_mailbox::build_block_dirty_meta(seq_lens, block_size, topk,
+                                     /*row_start=*/0,
+                                     /*num_reqs=*/rows, dirty_meta);
+
+  std::vector<int64_t> scored_rows;
+  scored_rows.reserve(rows);
+  const int32_t *dm = dirty_meta.const_data_ptr<int32_t>();
+  for (int64_t r = 0; r < rows; ++r) {
+    if (dm[r * c4_mailbox::kDirtyHeaderInts] > topk)
+      scored_rows.push_back(r);
+  }
+  const float *lut =
+      (values.numel() == 256 && values.scalar_type() == at::kFloat)
+          ? values.const_data_ptr<float>()
+          : nullptr;
+  TORCH_CHECK(query.element_size() != 1 || lut != nullptr,
+              "FP8 MiniMax query requires 256-entry float32 LUT");
+
+  std::vector<float> q_buf(static_cast<std::size_t>(rows * heads * kHeadDim),
+                           0.0f);
+  if (!scored_rows.empty()) {
+    unpack_block_queries(query, lut, scored_rows, heads, q_buf.data(),
+                         std::max(1, num_threads));
+  }
+  std::vector<float> scratch;
+  score_minimax_blocks_raw(
+      q_buf.data(), keys, pages, dm, c4_mailbox::kDirtyHeaderInts, rows, heads,
+      block_size, topk, init_blocks, local_blocks,
+      static_cast<float>(scale_log2e), score_lse, lut, std::max(1, num_threads),
+      use_avx512_topk, /*record_timing=*/false, out_indices.data_ptr<int32_t>(),
+      out_head_stride, out_row_stride, scratch);
+}
+
 struct C4MailboxPlan {
   struct LayerSlot {
     bool configured = false;
+    bool block_mode = false;
+    int block_size = 128;
+    float scale_log2e = 1.0f;
+    bool score_lse = false;
     Fp8Options options;
     int64_t layer_id = 0;
     at::Tensor keys;
@@ -1210,7 +1677,7 @@ struct C4MailboxPlan {
         page_size_(page_size), fp4_(fp4), layers_(num_layers),
         last_stats_(num_layers) {
     TORCH_CHECK(num_layers >= 1 && local_rows >= 1 && topk >= 1 && heads >= 1 &&
-                    page_size >= kTile,
+                    page_size >= 1,
                 "invalid C4MailboxPlan dimensions");
   }
 
@@ -1251,6 +1718,7 @@ struct C4MailboxPlan {
                        const at::Tensor &in_weights,
                        const at::Tensor &out_indices,
                        const at::Tensor &out_scores) {
+    TORCH_CHECK(page_size_ >= kTile, "C4MailboxPlan requires page_size >= 16");
     TORCH_CHECK(slot_idx >= 0 && slot_idx < num_layers_,
                 "slot_idx out of bounds");
     TORCH_CHECK(keys.device().is_cpu() && scales.device().is_cpu() &&
@@ -1296,6 +1764,7 @@ struct C4MailboxPlan {
           c4_amx::sign_symmetric(values.const_data_ptr<float>());
     }
 #endif
+    lay.block_mode = false;
     lay.layer_id = layer_id;
     lay.keys = keys;
     lay.scales = scales;
@@ -1308,6 +1777,51 @@ struct C4MailboxPlan {
     lay.in_weights = in_weights;
     lay.out_indices = out_indices;
     lay.out_scores = out_scores;
+    lay.configured = true;
+  }
+
+  void configure_block_layer(int slot_idx, int64_t layer_id,
+                             const at::Tensor &keys, const at::Tensor &values,
+                             int block_size, float scale_log2e, bool score_lse,
+                             const at::Tensor &in_q,
+                             const at::Tensor &out_indices) {
+    TORCH_CHECK(slot_idx >= 0 && slot_idx < num_layers_,
+                "slot_idx out of bounds");
+    TORCH_CHECK(heads_ == 1,
+                "configure_block_layer requires heads == 1 per rank");
+    TORCH_CHECK(block_size >= 1, "invalid block_size");
+    TORCH_CHECK(keys.device().is_cpu() && keys.is_contiguous() &&
+                    keys.size(-1) == kHeadDim && keys.dim() >= 2,
+                "invalid block-mode keys tensor");
+    TORCH_CHECK(values.device().is_cpu() && values.is_contiguous(),
+                "invalid block-mode values tensor");
+    if (keys.element_size() == 1 || in_q.element_size() == 1) {
+      TORCH_CHECK(values.scalar_type() == at::kFloat && values.numel() == 256,
+                  "FP8 block-mode layer requires 256-entry float32 LUT");
+    }
+    TORCH_CHECK(in_q.device().is_cpu() && in_q.is_contiguous() &&
+                    in_q.numel() == local_rows_ * heads_ * kHeadDim &&
+                    (in_q.element_size() == 1 ||
+                     in_q.scalar_type() == at::kBFloat16 ||
+                     in_q.scalar_type() == at::kHalf ||
+                     in_q.scalar_type() == at::kFloat),
+                "invalid block-mode in_q mailbox tensor");
+    check_result(out_indices, 2);
+    TORCH_CHECK(out_indices.size(0) == local_rows_ &&
+                    out_indices.size(1) == topk_,
+                "out_indices shape mismatch");
+
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    auto &lay = layers_[slot_idx];
+    lay.block_mode = true;
+    lay.block_size = block_size;
+    lay.scale_log2e = scale_log2e;
+    lay.score_lse = score_lse;
+    lay.layer_id = layer_id;
+    lay.keys = keys;
+    lay.values = values;
+    lay.in_q = in_q;
+    lay.out_indices = out_indices;
     lay.configured = true;
   }
 
@@ -1446,6 +1960,18 @@ public:
     default_plan_->configure_layer(
         slot_idx, layer_id, keys, scales, values, weight_scale, split_scales,
         in_q, in_q_scales, in_weights, out_indices, out_scores);
+  }
+
+  void configure_block_layer(int slot_idx, int64_t layer_id,
+                             const at::Tensor &keys, const at::Tensor &values,
+                             int block_size, float scale_log2e, bool score_lse,
+                             const at::Tensor &in_q,
+                             const at::Tensor &out_indices) {
+    TORCH_CHECK(default_plan_ != nullptr,
+                "configure_block_layer requires default-plan C4MailboxWorker");
+    default_plan_->configure_block_layer(slot_idx, layer_id, keys, values,
+                                         block_size, scale_log2e, score_lse,
+                                         in_q, out_indices);
   }
 
   uint64_t allocate_step_seq() {
@@ -1681,7 +2207,8 @@ private:
           c4_mailbox::LayerHostStats st{};
           st.layer_id = lay.layer_id;
           st.rows = static_cast<int64_t>(scored_rows.size());
-          st.slots = total_slots;
+          st.slots =
+              lay.block_mode ? (total_slots * lay.block_size) : total_slots;
 
           if (scored_rows.empty()) {
             int32_t *out_idx = lay.out_indices.data_ptr<int32_t>();
@@ -1720,47 +2247,66 @@ private:
           }
           const Clock::time_point t_q_arrived = Clock::now();
 
-          Fp8Batch fp8;
-          fp8.options = lay.options;
-          auto materialize = [&] {
-            dequantize_layer_inputs(plan, lay, scored_rows, step_workers,
-                                    &aff_plan);
-          };
-          if (fp8.options.fused_query) {
-            fp8.query = static_cast<const uint8_t *>(lay.in_q.const_data_ptr());
-            fp8.weights = weight_rows(plan, lay);
-            fp8.materialize = materialize;
-          } else {
-            materialize();
-          }
-
-          bool amx_dis =
-              __atomic_load_n(&amx_disabled_sticky_, __ATOMIC_ACQUIRE);
           HistRunMetrics run_m;
-          if (plan.fp4_) {
-            run_m = hist_topk_raw<true>(
-                q_buf_.data(), w_buf_.data(), lay.keys, lay.scales,
-                cfg.page_table, plan.dirty_meta_ptr_, plan.dirty_meta_stride_,
-                plan.local_rows_, plan.heads_, plan.topk_,
-                lay.values.const_data_ptr<float>(), cfg.num_threads,
-                cfg.use_amx, cfg.use_avx512_topk, cfg.use_batch,
-                cfg.num_init_tokens, cfg.num_local_tokens, cfg.record_timing,
-                amx_dis, lay.out_indices.data_ptr<int32_t>(),
-                lay.out_scores.data_ptr<float>(), logits_scratch_, &aff_plan);
+          if (lay.block_mode) {
+            const float *lut = (lay.values.numel() == 256 &&
+                                lay.values.scalar_type() == at::kFloat)
+                                   ? lay.values.const_data_ptr<float>()
+                                   : nullptr;
+            unpack_block_queries(lay.in_q, lut, scored_rows, plan.heads_,
+                                 q_buf_.data(), cfg.num_threads, &aff_plan);
+            run_m = score_minimax_blocks_raw(
+                q_buf_.data(), lay.keys, cfg.page_table, plan.dirty_meta_ptr_,
+                plan.dirty_meta_stride_, plan.local_rows_, plan.heads_,
+                lay.block_size, plan.topk_, cfg.num_init_tokens,
+                cfg.num_local_tokens, lay.scale_log2e, lay.score_lse, lut,
+                cfg.num_threads, cfg.use_avx512_topk, cfg.record_timing,
+                lay.out_indices.data_ptr<int32_t>(),
+                /*out_head_stride=*/0, /*out_row_stride=*/plan.topk_,
+                logits_scratch_, &aff_plan);
           } else {
-            run_m = hist_topk_raw<false>(
-                q_buf_.data(), w_buf_.data(), lay.keys, lay.scales,
-                cfg.page_table, plan.dirty_meta_ptr_, plan.dirty_meta_stride_,
-                plan.local_rows_, plan.heads_, plan.topk_,
-                lay.values.const_data_ptr<float>(), cfg.num_threads,
-                cfg.use_amx, cfg.use_avx512_topk, cfg.use_batch,
-                cfg.num_init_tokens, cfg.num_local_tokens, cfg.record_timing,
-                amx_dis, lay.out_indices.data_ptr<int32_t>(),
-                lay.out_scores.data_ptr<float>(), logits_scratch_, &aff_plan,
-                &fp8);
+            Fp8Batch fp8;
+            fp8.options = lay.options;
+            auto materialize = [&] {
+              dequantize_layer_inputs(plan, lay, scored_rows, step_workers,
+                                      &aff_plan);
+            };
+            if (fp8.options.fused_query) {
+              fp8.query =
+                  static_cast<const uint8_t *>(lay.in_q.const_data_ptr());
+              fp8.weights = weight_rows(plan, lay);
+              fp8.materialize = materialize;
+            } else {
+              materialize();
+            }
+
+            bool amx_dis =
+                __atomic_load_n(&amx_disabled_sticky_, __ATOMIC_ACQUIRE);
+            if (plan.fp4_) {
+              run_m = hist_topk_raw<true>(
+                  q_buf_.data(), w_buf_.data(), lay.keys, lay.scales,
+                  cfg.page_table, plan.dirty_meta_ptr_, plan.dirty_meta_stride_,
+                  plan.local_rows_, plan.heads_, plan.topk_,
+                  lay.values.const_data_ptr<float>(), cfg.num_threads,
+                  cfg.use_amx, cfg.use_avx512_topk, cfg.use_batch,
+                  cfg.num_init_tokens, cfg.num_local_tokens, cfg.record_timing,
+                  amx_dis, lay.out_indices.data_ptr<int32_t>(),
+                  lay.out_scores.data_ptr<float>(), logits_scratch_, &aff_plan);
+            } else {
+              run_m = hist_topk_raw<false>(
+                  q_buf_.data(), w_buf_.data(), lay.keys, lay.scales,
+                  cfg.page_table, plan.dirty_meta_ptr_, plan.dirty_meta_stride_,
+                  plan.local_rows_, plan.heads_, plan.topk_,
+                  lay.values.const_data_ptr<float>(), cfg.num_threads,
+                  cfg.use_amx, cfg.use_avx512_topk, cfg.use_batch,
+                  cfg.num_init_tokens, cfg.num_local_tokens, cfg.record_timing,
+                  amx_dis, lay.out_indices.data_ptr<int32_t>(),
+                  lay.out_scores.data_ptr<float>(), logits_scratch_, &aff_plan,
+                  &fp8);
+            }
+            if (amx_dis)
+              __atomic_store_n(&amx_disabled_sticky_, true, __ATOMIC_RELEASE);
           }
-          if (amx_dis)
-            __atomic_store_n(&amx_disabled_sticky_, true, __ATOMIC_RELEASE);
 
           if (cfg.record_timing) {
             const Clock::time_point t_done = Clock::now();
@@ -1854,6 +2400,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "lengths"_a, "write_locs"_a, "page_size"_a, "topk"_a, "row_start"_a,
         "num_reqs"_a, "dirty_meta"_a, "compact_tail"_a = false,
         pybind11::call_guard<pybind11::gil_scoped_release>());
+  m.def("build_block_dirty_meta", &c4_mailbox::build_block_dirty_meta,
+        "lengths"_a, "block_size"_a, "topk"_a, "row_start"_a, "num_reqs"_a,
+        "dirty_meta"_a, pybind11::call_guard<pybind11::gil_scoped_release>());
+  m.def("minimax_block_topk", &minimax_block_topk, "query"_a, "keys"_a,
+        "pages"_a, "seq_lens"_a, "values"_a, "block_size"_a, "topk"_a,
+        "init_blocks"_a, "local_blocks"_a, "scale_log2e"_a, "score_lse"_a,
+        "num_threads"_a, "use_avx512_topk"_a, "out_indices"_a,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
   auto bind_hist = [&](const char *name, auto fn) {
     m.def(name, fn, "query"_a, "weights"_a, "keys"_a, "scales"_a, "pages"_a,
           "dirty_meta"_a, "values"_a, "num_threads"_a, "out_indices"_a,
@@ -1885,6 +2439,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            "layer_id"_a, "keys"_a, "scales"_a, "values"_a, "weight_scale"_a,
            "split_scales"_a, "in_q"_a, "in_q_scales"_a, "in_weights"_a,
            "out_indices"_a, "out_scores"_a)
+      .def("configure_block_layer", &C4MailboxPlan::configure_block_layer,
+           "slot_idx"_a, "layer_id"_a, "keys"_a, "values"_a, "block_size"_a,
+           "scale_log2e"_a, "score_lse"_a, "in_q"_a, "out_indices"_a)
       .def("layer_stats", [](C4MailboxPlan &self) {
         return stats_to_pylist(self.stats_snapshot());
       });
@@ -1903,6 +2460,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            "layer_id"_a, "keys"_a, "scales"_a, "values"_a, "weight_scale"_a,
            "split_scales"_a, "in_q"_a, "in_q_scales"_a, "in_weights"_a,
            "out_indices"_a, "out_scores"_a)
+      .def("configure_block_layer", &C4MailboxWorker::configure_block_layer,
+           "slot_idx"_a, "layer_id"_a, "keys"_a, "values"_a, "block_size"_a,
+           "scale_log2e"_a, "score_lse"_a, "in_q"_a, "out_indices"_a)
       .def("allocate_step_seq", &C4MailboxWorker::allocate_step_seq)
       .def("kick_plan", &C4MailboxWorker::kick_plan, "plan"_a, "step_seq"_a,
            "page_table_local"_a, "num_threads"_a, "use_amx"_a,

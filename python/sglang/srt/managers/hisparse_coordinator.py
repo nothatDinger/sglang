@@ -635,6 +635,7 @@ class HiSparseCoordinator:
                     end_layer=self.mem_pool_device.end_layer,
                     host_to_device_ratio=host_to_device_ratio,
                     page_size=self.mem_pool_device.page_size,
+                    host_token_capacity=getattr(kvcache, "hisparse_host_tokens", None),
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
@@ -775,32 +776,59 @@ class HiSparseCoordinator:
 
         from sglang.srt.layers.attention.dsv4.decode_config import c4_prefetch_mode
 
+        mm_index_cache = (
+            getattr(kvcache, "index_k_cache", None) if self.is_m3_hisparse else None
+        )
+        if mm_index_cache is not None:
+            mm_index_cache.coordinator_ref = weakref.ref(self)
+
         self.c4_prefetch_stream = None
-        self.c4_prefetch_mode = c4_prefetch_mode() if self.is_dsv4_hisparse else "off"
+        self._mm_prefetch_block_ids: Dict[int, torch.Tensor] = {}
+        raw_prefetch_mode = (
+            c4_prefetch_mode()
+            if (self.is_dsv4_hisparse or mm_index_cache is not None)
+            else "off"
+        )
+        if self.is_m3_hisparse and raw_prefetch_mode == "delta":
+            raw_prefetch_mode = "oneshot"
+        self.c4_prefetch_mode = raw_prefetch_mode
         if (
             self.c4_prefetch_mode != "off"
             and is_cuda()
             and not _is_hip
             and not self.skip_io
             and not self.enable_prefetch
-            and getattr(kvcache, "offload_c4_indexer", False)
+            and (
+                getattr(kvcache, "offload_c4_indexer", False)
+                or mm_index_cache is not None
+            )
             and envs.SGLANG_INDEX_LAYER_AHEAD.get()
             and envs.SGLANG_DSV4_C4_INDEX_GRAPH_MODE.get() == "in_graph"
             and envs.SGLANG_DEBUG_INDEX_AHEAD_SCORING.get() in ("auto", "target_main")
         ):
             # Keep speculative IDs/slots separate from live attention. In
             # delta mode the HCA fork and CSA join serialize scratch reuse.
-            logger.info("HiSparse C4 KV prefetch mode=%s", self.c4_prefetch_mode)
+            logger.info("HiSparse KV prefetch mode=%s", self.c4_prefetch_mode)
             self.c4_prefetch_stream = device_module.Stream(device=device)
-            self._c4_prefetch_ids = torch.empty_like(self.raw_indices_buffer)
-            self._c4_prefetch_locs = torch.empty_like(self.raw_indices_buffer)
             self._c4_prefetch_count = torch.empty_like(self.num_real_reqs)
-            if self.c4_prefetch_mode == "delta":
-                from sglang.kernels.ops.kvcache.c4_delta import C4DeltaWorkspace
+            if self.is_m3_hisparse:
+                self._c4_prefetch_locs = torch.empty_like(self.top_k_device_locs_buffer)
+                default_topk_blocks = self.top_k // max(1, self.page_size)
+                if default_topk_blocks > 0:
+                    self._mm_prefetch_block_ids[default_topk_blocks] = torch.empty(
+                        (max_num_req_slots, default_topk_blocks),
+                        dtype=torch.int32,
+                        device=device,
+                    )
+            else:
+                self._c4_prefetch_ids = torch.empty_like(self.raw_indices_buffer)
+                self._c4_prefetch_locs = torch.empty_like(self.raw_indices_buffer)
+                if self.c4_prefetch_mode == "delta":
+                    from sglang.kernels.ops.kvcache.c4_delta import C4DeltaWorkspace
 
-                self._c4_delta = C4DeltaWorkspace.allocate(
-                    max_num_req_slots, self.top_k, self.device_buffer_size, device
-                )
+                    self._c4_delta = C4DeltaWorkspace.allocate(
+                        max_num_req_slots, self.top_k, self.device_buffer_size, device
+                    )
 
     def _init_shared_index_prefetch(
         self,
@@ -1652,6 +1680,105 @@ class HiSparseCoordinator:
                 layer_id,
                 prefetch=True,
                 delta=delta,
+            )
+            return stream.record_event()
+
+    def prefetch_minimax_blocks(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        layer_id: int,
+        sparse_block_size: int,
+        rows: slice,
+        step_ctrl: torch.Tensor,
+        mailbox_sync: torch.Tensor,
+        hist_indices: torch.Tensor,
+        dirty_meta: torch.Tensor,
+        slot_idx: int,
+        q_ready: torch.Event | None,
+    ) -> torch.Event | None:
+        """Speculatively warm this rank's rows of the next sparse layer's MHA block KV."""
+        from sglang.kernels.ops.attention.dsv4.c4_tail_merge import c4_stage_prefetch
+        from sglang.srt.layers.attention.dsv4.cpu_indexer import (
+            _relaxed_cuda_capture_mode,
+        )
+
+        assert self.is_m3_hisparse
+        stream = self.c4_prefetch_stream
+        n = rows.stop - rows.start
+        if (
+            stream is None
+            or n <= 0
+            or sparse_block_size <= 0
+            or rows.stop > req_pool_indices.numel()
+            or rows.stop > seq_lens.numel()
+        ):
+            return None
+
+        topk_blocks = int(hist_indices.shape[1])
+        num_selected_tokens = topk_blocks * sparse_block_size
+        hot_size_blocks = self.device_buffer_size // sparse_block_size
+        if (
+            topk_blocks <= 0
+            or num_selected_tokens > self.device_buffer_size
+            or hot_size_blocks < topk_blocks
+        ):
+            return None
+
+        id_buf = self._mm_prefetch_block_ids.get(topk_blocks)
+        if id_buf is None:
+            with _relaxed_cuda_capture_mode(self.req_to_host_pool.device):
+                id_buf = torch.empty(
+                    (self.req_to_host_pool.shape[0], topk_blocks),
+                    dtype=torch.int32,
+                    device=self.req_to_host_pool.device,
+                )
+            self._mm_prefetch_block_ids[topk_blocks] = id_buf
+
+        host_layer = layer_id - self.mem_pool_device.start_layer
+        one_shot = getattr(self, "c4_prefetch_mode", "legacy") in ("oneshot", "delta")
+        stream.wait_stream(device_module.current_stream())
+        if q_ready is not None and not one_shot:
+            stream.wait_event(q_ready)
+        with device_module.stream(stream):
+            ids = id_buf[:n]
+            c4_stage_prefetch(
+                step_ctrl,
+                mailbox_sync,
+                hist_indices[:n],
+                dirty_meta[:n],
+                self.num_real_reqs,
+                self._c4_prefetch_count,
+                ids,
+                slot_idx,
+                rows.start,
+                hot_size_blocks,
+                one_shot=one_shot,
+                clean_only=True,
+            )
+            load_blocks_to_device_buffer_mha(
+                top_k_blocks=ids,
+                device_buffer_tokens=self.req_device_buffer_tokens[host_layer],
+                host_cache_locs=self.req_to_host_pool,
+                device_buffer_locs=self.req_device_buffer_token_locs[host_layer],
+                host_cache_k=self.mem_pool_host.k_buffer[host_layer],
+                host_cache_v=self.mem_pool_host.v_buffer[host_layer],
+                device_buffer_k=self.mem_pool_device.layer_router.read(layer_id).key(),
+                device_buffer_v=self.mem_pool_device.layer_router.read(
+                    layer_id
+                ).value(),
+                top_k_device_locs=self._c4_prefetch_locs[:n, :num_selected_tokens],
+                req_pool_indices=req_pool_indices[rows],
+                seq_lens=seq_lens.reshape(-1)[rows],
+                lru_slots=self.lru_slots[host_layer],
+                item_size_bytes=self.item_size_bytes,
+                hot_buffer_size=self.device_buffer_size,
+                sparse_block_size=sparse_block_size,
+                page_size=1,
+                block_size=self.swap_in_block_size,
+                num_real_reqs=self._c4_prefetch_count,
+                skip_io=self.skip_io,
             )
             return stream.record_event()
 

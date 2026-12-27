@@ -359,6 +359,8 @@ class _PoolSizes(msgspec.Struct, frozen=True, kw_only=True):
     unified_memory_pool_bytes: Optional[int] = None
     unified_total_bytes: Optional[int] = None
     hisparse_blocks: tuple[int, int, int] | None = None
+    hisparse_host_tokens: Optional[int] = None
+    minimax_shared_blocks: tuple[int, int] | None = None
 
 
 def host_only_mamba_checkpoint() -> bool:
@@ -759,6 +761,12 @@ class KVCacheConfigurator:
             c128_state_dtype=c128_state_dtype,
             unified_total_bytes=config.unified_total_bytes,
             hisparse_blocks=None if self.is_draft_worker else config.hisparse_blocks,
+            hisparse_host_tokens=(
+                None if self.is_draft_worker else config.hisparse_host_tokens
+            ),
+            minimax_shared_blocks=(
+                None if self.is_draft_worker else config.minimax_shared_blocks
+            ),
         )
 
     def _init_pools(
@@ -1962,6 +1970,8 @@ class KVCacheConfigurator:
                 )
                 token_to_kv_pool = self._build_minimax_sparse_kv_pool(
                     max_total_num_tokens=sizes.max_total_num_tokens,
+                    hisparse_host_tokens=sizes.hisparse_host_tokens,
+                    minimax_shared_blocks=sizes.minimax_shared_blocks,
                 )
             elif is_unlimited_ocr_v2(self.model_config.hf_config):
                 self._reject_registered_kv_cache_dtype(
@@ -2812,8 +2822,15 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
-    def _build_minimax_sparse_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
+    def _build_minimax_sparse_kv_pool(
+        self,
+        *,
+        max_total_num_tokens: int,
+        hisparse_host_tokens: Optional[int] = None,
+        minimax_shared_blocks: tuple[int, int] | None = None,
+    ) -> KVCache:
         from sglang.srt.configs.model_config import (
+            use_minimax_index_offload,
             uses_minimax_m3_packed_nvfp4_kv,
         )
         from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
@@ -2825,13 +2842,68 @@ class KVCacheConfigurator:
             sparse_cfg
         )
         enable_hisparse = get_memory().enable_hisparse
-        hisparse_kwargs = {}
+        head_num = self.model_config.get_num_kv_heads(
+            get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+        )
+        head_dim = self.model_config.head_dim
+        hisparse_kwargs: dict[str, Any] = {}
         if enable_hisparse:
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
             hisparse_kwargs["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+            if hisparse_host_tokens is not None:
+                hisparse_kwargs["hisparse_host_tokens"] = hisparse_host_tokens
+            offload_index_k = not self.is_draft_worker and use_minimax_index_offload(
+                _hf_config, self.server_args
+            )
+            if offload_index_k:
+                total_idx_heads = int(
+                    sparse_cfg.get(
+                        "sparse_num_index_heads", get_parallel().attn_tp_size
+                    )
+                )
+                hisparse_kwargs["offload_index_k"] = True
+                hisparse_kwargs["index_replica_size"] = max(
+                    1, get_parallel().attn_tp_size // max(1, total_idx_heads)
+                )
+            local_dense = [
+                lid
+                for lid in dense_layer_ids
+                if self.layer_info.start_layer <= lid < self.layer_info.end_layer
+            ]
+            local_sparse = [
+                lid
+                for lid in sparse_layer_ids
+                if self.layer_info.start_layer <= lid < self.layer_info.end_layer
+            ]
+            if minimax_shared_blocks is not None and local_dense and local_sparse:
+                from sglang.srt.model_executor.minimax_hisparse_sizing import (
+                    MiniMaxSharedLayout,
+                    MiniMaxSharedMHAStorage,
+                )
+
+                page_bytes = (
+                    self.pool_page_size
+                    * head_num
+                    * head_dim
+                    * torch._utils._element_size(self.kv_cache_dtype)
+                )
+                layout = MiniMaxSharedLayout(
+                    counts=minimax_shared_blocks,
+                    layers=(len(local_dense), len(local_sparse)),
+                    page_size=self.pool_page_size,
+                    page_bytes=page_bytes,
+                )
+                hisparse_kwargs["shared_mha_storage"] = MiniMaxSharedMHAStorage(
+                    layout,
+                    dtype=self.kv_cache_dtype,
+                    head_num=head_num,
+                    head_dim=head_dim,
+                    device=self.device,
+                    live_limit=hisparse_host_tokens,
+                )
         pool_cls = MiniMaxSparseKVPool
         if uses_minimax_m3_packed_nvfp4_kv(
             self.model_config.quantization,
@@ -2840,6 +2912,9 @@ class KVCacheConfigurator:
             from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 
             pool_cls = MiniMaxM3Nvfp4KVPool
+            hisparse_kwargs = {
+                k: v for k, v in hisparse_kwargs.items() if k == "host_to_device_ratio"
+            }
         token_to_kv_pool = pool_cls(
             size=max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -2851,10 +2926,8 @@ class KVCacheConfigurator:
                 kv_cache_dtype=self.kv_cache_dtype,
                 model_dtype=self.model_dtype,
             ),
-            head_num=self.model_config.get_num_kv_heads(
-                get_parallel().attn_tp_size, get_parallel().attn_dcp_size
-            ),
-            head_dim=self.model_config.head_dim,
+            head_num=head_num,
+            head_dim=head_dim,
             idx_head_dim=sparse_cfg["sparse_index_dim"],
             dense_layer_ids=dense_layer_ids,
             sparse_layer_ids=sparse_layer_ids,
@@ -3289,6 +3362,7 @@ class KVCacheConfigurator:
                             kvcache=token_to_kv_pool,
                             need_sort=need_sort,
                             host_to_device_ratio=hisparse_cfg.host_to_device_ratio,
+                            full_size=sizes.hisparse_host_tokens,
                         )
                     elif self.kv_shard_size > 1:
                         # Logical-page sharding: index space widened xN over
@@ -3614,6 +3688,15 @@ class KVCacheConfigurator:
         optional ``cap_tokens`` clamp."""
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             return self._unified_config_from_budget(budget_bytes, cap_tokens=cap_tokens)
+        from sglang.srt.model_executor.minimax_hisparse_sizing import (
+            solve_minimax_hisparse_config,
+            uses_minimax_hisparse_request_sizing,
+        )
+
+        if uses_minimax_hisparse_request_sizing(self):
+            return solve_minimax_hisparse_config(
+                self, budget_bytes, cap_tokens=cap_tokens
+            )
         # Local import avoids a pool_configurator import cycle.
         from sglang.srt.model_executor.pool_configurator import (
             create_memory_pool_configurator,

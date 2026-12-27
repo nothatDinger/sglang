@@ -278,6 +278,63 @@ inline bool build_dirty_meta(const at::Tensor &page_table,
   return has_scored;
 }
 
+// Populate dirty_meta [B_local, >= kDirtyHeaderInts] for block-sparse indexers
+// where local_blocks >= 1 pins the newest block so dirty_count is always 0:
+// meta[0] = num_blocks, meta[1] = 0, meta[2] = token_seq_len, meta[3] = 0.
+// Returns true iff at least one local row has num_blocks > topk.
+inline bool build_block_dirty_meta(const at::Tensor &lengths_tensor,
+                                   int64_t block_size, int64_t topk,
+                                   int64_t row_start, int64_t num_reqs,
+                                   at::Tensor &dirty_meta) {
+  TORCH_CHECK(lengths_tensor.device().is_cpu() &&
+                  (lengths_tensor.scalar_type() == at::kInt ||
+                   lengths_tensor.scalar_type() == at::kLong),
+              "build_block_dirty_meta requires CPU int32/int64 lengths");
+  TORCH_CHECK(dirty_meta.device().is_cpu() &&
+                  dirty_meta.scalar_type() == at::kInt &&
+                  dirty_meta.dim() == 2 && dirty_meta.is_contiguous() &&
+                  dirty_meta.size(1) >= kDirtyHeaderInts,
+              "invalid dirty_meta tensor");
+  TORCH_CHECK(block_size > 0 && topk > 0, "invalid block_size or topk");
+
+  const int64_t local_rows = dirty_meta.size(0);
+  const int64_t total_len_rows = lengths_tensor.numel();
+  const auto len_contig = lengths_tensor.reshape({-1}).contiguous();
+  const bool len_i64 = len_contig.scalar_type() == at::kLong;
+  const int64_t *len_p64 =
+      len_i64 ? len_contig.const_data_ptr<int64_t>() : nullptr;
+  const int32_t *len_p32 =
+      len_i64 ? nullptr : len_contig.const_data_ptr<int32_t>();
+
+  const int64_t stride = dirty_meta.size(1);
+  int32_t *meta_base = dirty_meta.data_ptr<int32_t>();
+  bool has_scored = false;
+
+  for (int64_t lr = 0; lr < local_rows; ++lr) {
+    int32_t *meta = meta_base + lr * stride;
+    const int64_t gr = row_start + lr;
+    if (gr >= num_reqs || gr >= total_len_rows) {
+      meta[0] = 0;
+      meta[1] = 0;
+      meta[2] = 0;
+      meta[3] = 0;
+      continue;
+    }
+    const int64_t raw_len = len_i64 ? len_p64[gr] : len_p32[gr];
+    const int64_t seq_len = std::max<int64_t>(0, raw_len);
+    const int32_t num_blocks = static_cast<int32_t>(
+        seq_len > 0 ? (seq_len + block_size - 1) / block_size : 0);
+    meta[0] = num_blocks;
+    meta[1] = 0;
+    meta[2] = static_cast<int32_t>(seq_len);
+    meta[3] = 0;
+    if (num_blocks > topk) {
+      has_scored = true;
+    }
+  }
+  return has_scored;
+}
+
 inline float bf16_bits_to_f32(uint16_t bits) {
   const uint32_t u = static_cast<uint32_t>(bits) << 16;
   float out;

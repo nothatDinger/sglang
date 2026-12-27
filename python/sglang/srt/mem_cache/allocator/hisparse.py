@@ -34,6 +34,10 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
         return self._kvcache
 
     def available_size(self) -> int:
+        if getattr(self, "shared_blocks", None) is not None and hasattr(
+            self.shared_blocks, "available_extend_tokens"
+        ):
+            return self.shared_blocks.available_extend_tokens()
         return min(
             self.logical_attn_allocator.available_size(),
             self.hisparse_attn_allocator.available_size() * self.compress_ratio,
@@ -49,6 +53,18 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
         extend_num_tokens: int,
     ):
         """Allocate only logical indices without hisparse device indices."""
+        if getattr(self, "shared_blocks", None) is not None and hasattr(
+            self.shared_blocks, "available_extend_tokens"
+        ):
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.page_size,
+                prefix_lens=prefix_lens_cpu,
+            )
+            if not self.shared_blocks.ensure(
+                dense=num_new_pages * self.page_size, sparse=0
+            ):
+                return None
         return self.logical_attn_allocator.alloc_extend(
             prefix_lens,
             prefix_lens_cpu,
@@ -64,6 +80,18 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,  # last_loc for full layers
     ):
+        if getattr(self, "shared_blocks", None) is not None and hasattr(
+            self.shared_blocks, "available_extend_tokens"
+        ):
+            count = (
+                int(((seq_lens_cpu - 1) % self.page_size == 0).sum().item())
+                if self.page_size > 1
+                else len(seq_lens_cpu)
+            )
+            if count and not self.shared_blocks.ensure(
+                dense=count * self.page_size, sparse=0
+            ):
+                return None
         return self.logical_attn_allocator.alloc_decode(
             seq_lens, seq_lens_cpu, last_loc
         )
@@ -85,9 +113,17 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
                     ),
                 ]
             )
-        extra_indices = self.hisparse_attn_allocator.alloc(
-            need_size - len(hisparse_indices)
-        )
+        extra_need = need_size - len(hisparse_indices)
+        if (
+            extra_need > 0
+            and getattr(self, "shared_blocks", None) is not None
+            and hasattr(self.shared_blocks, "available_extend_tokens")
+        ):
+            if not self.shared_blocks.ensure(dense=0, sparse=extra_need):
+                raise AssertionError(
+                    "Shared HiSparse block transfer failed in alloc_device_buffer"
+                )
+        extra_indices = self.hisparse_attn_allocator.alloc(extra_need)
         assert extra_indices is not None, (
             "Hisparse allocation failed in alloc_device_buffer"
         )
@@ -102,6 +138,10 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
     def clear(self):
         self.logical_attn_allocator.clear()
         self.hisparse_attn_allocator.clear()
+        if getattr(self, "shared_blocks", None) is not None and hasattr(
+            self.shared_blocks, "available_extend_tokens"
+        ):
+            self.shared_blocks.reset()
         # Keep the trailing -1: it is what a last_loc of -1 translates to.
         self.full_to_hisparse_device_index_mapping[:-1].fill_(0)
         self.free_group = None
@@ -138,6 +178,8 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
 
 
 class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
+    shared_blocks = None
+
     def __init__(
         self,
         size: int,
@@ -147,10 +189,21 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         kvcache: HiSparseDSATokenToKVPool | MiniMaxSparseKVPool,
         need_sort: bool,
         host_to_device_ratio: int = 2,
+        full_size: int | None = None,
     ):
         self._kvcache = kvcache
-        self._size_full = size * host_to_device_ratio
-        self._size_hisparse = size
+        self.shared_blocks = getattr(kvcache, "shared_mha_storage", None)
+        if self.shared_blocks is not None:
+            self._size_full = int(self.shared_blocks.virtual_tokens(0))
+            self._size_hisparse = int(self.shared_blocks.virtual_tokens(1))
+            need_sort = True
+        else:
+            if full_size is None:
+                full_size = getattr(kvcache, "hisparse_host_tokens", None)
+            self._size_full = (
+                int(full_size) if full_size is not None else size * host_to_device_ratio
+            )
+            self._size_hisparse = size
         self.compress_ratio = 1
         self.dtype = dtype
         self.device = device
@@ -192,6 +245,10 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         self.free_pages = None
         self.release_pages = None
         self.free_group = None
+        if self.shared_blocks is not None:
+            self.shared_blocks.bind(
+                self.logical_attn_allocator, self.hisparse_attn_allocator
+            )
         self.clear()
         self._kvcache.register_mapping(
             weakref.proxy(self.full_to_hisparse_device_index_mapping)
@@ -292,6 +349,10 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         num_new_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
         )
+        if self.shared_blocks is not None:
+            need_tokens = num_new_pages * self.page_size
+            if not self.shared_blocks.ensure(dense=need_tokens, sparse=need_tokens):
+                return None
         if (
             num_new_pages
             > self.logical_attn_allocator.available_size() // self.page_size

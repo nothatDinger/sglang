@@ -26,6 +26,7 @@ def _jit_c4_mailbox_ops_module() -> Module:
             ("stage_prefetch", "C4MailboxOps::stage_prefetch"),
             ("publish_q_ready", "C4MailboxOps::publish_q_ready"),
             ("record_step_timer", "C4MailboxOps::record_step_timer"),
+            ("wait_and_copy_clean", "C4MailboxOps::wait_and_copy_clean"),
         ],
     )
 
@@ -99,6 +100,26 @@ def c4_stage_prefetch(
         hot_size,
         one_shot,
         clean_only,
+    )
+
+
+def c4_wait_and_copy_clean(
+    *,
+    step_ctrl: torch.Tensor,
+    mailbox_sync: torch.Tensor,
+    hist_indices: torch.Tensor,
+    dirty_meta: torch.Tensor,
+    out_indices: torch.Tensor,
+    slot_idx: int,
+) -> None:
+    """Acquire ``topk_ready_seq >= step_ctrl[0]`` and copy clean indices on GPU."""
+    _jit_c4_mailbox_ops_module().wait_and_copy_clean(
+        step_ctrl,
+        mailbox_sync,
+        hist_indices,
+        dirty_meta,
+        out_indices,
+        int(slot_idx),
     )
 
 

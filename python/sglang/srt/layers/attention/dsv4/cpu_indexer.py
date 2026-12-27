@@ -71,11 +71,21 @@ def link_index_prediction_layers(layers, *, subbatch_start=None):
     for layer in layers:
         attn = layer.self_attn
         indexer = getattr(attn, "indexer", None)
-        if (
+        is_minimax_sparse = (
             indexer is None
-            or getattr(attn, "skip_topk", False)  # GLM IndexShare
-            or getattr(attn, "compress_ratio", 4) != 4  # DeepSeek V4 CSA
+            and getattr(attn, "is_sparse_attention_layer", False)
+            and getattr(attn, "disable_index_value", False)
+            and not getattr(attn, "skip_topk", False)
+        )
+        if is_minimax_sparse:
+            holder = attn
+        elif (
+            indexer is not None
+            and not getattr(attn, "skip_topk", False)  # GLM IndexShare
+            and getattr(attn, "compress_ratio", 4) == 4  # DeepSeek V4 CSA
         ):
+            holder = indexer
+        else:
             continue
         if previous is not None:
             previous.next_index_attention = weakref.ref(attn)
@@ -84,7 +94,7 @@ def link_index_prediction_layers(layers, *, subbatch_start=None):
                 and previous.layer_id < subbatch_start <= attn.layer_id
             ):
                 previous.next_index_crosses_subbatch_split = True
-        previous = indexer
+        previous = holder
 
 
 @cache
@@ -349,6 +359,7 @@ class CPUDecodeIndexer:
         use_amx: bool = False,
         use_avx512_topk: bool = False,
         use_batch: bool = False,
+        replica_size: int | None = None,
     ):
         self.num_init_tokens = num_init_tokens
         self.num_local_tokens = num_local_tokens
@@ -378,12 +389,27 @@ class CPUDecodeIndexer:
             )
             local_rank = torch.distributed.get_rank() % local_ranks
             if parallel.attn_tp_size > 1 and parallel.attn_cp_size == 1:
-                self.row_shard = RowShard(
-                    group=parallel.attn_tp_group,
-                    rank=parallel.attn_tp_rank,
-                    world=parallel.attn_tp_size,
-                    row_align=1,
-                )
+                if replica_size is None:
+                    self.row_shard = RowShard(
+                        group=parallel.attn_tp_group,
+                        rank=parallel.attn_tp_rank,
+                        world=parallel.attn_tp_size,
+                        row_align=1,
+                    )
+                elif (
+                    replica_size > 1
+                    and parallel.attn_tp_size >= replica_size
+                    and parallel.attn_tp_size % replica_size == 0
+                ):
+                    self.row_shard = RowShard(
+                        group=parallel.attn_tp_group,
+                        rank=parallel.attn_tp_rank % replica_size,
+                        world=replica_size,
+                        row_align=1,
+                        group_world=parallel.attn_tp_size,
+                        group_offset=(parallel.attn_tp_rank // replica_size)
+                        * replica_size,
+                    )
         self._local_rank = local_rank
         self._local_ranks = local_ranks
         configured = envs.SGLANG_DSV4_CPU_INDEXER_THREADS.get()

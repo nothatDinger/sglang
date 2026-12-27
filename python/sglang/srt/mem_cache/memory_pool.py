@@ -6232,12 +6232,20 @@ class MiniMaxSparseKVPool(KVCache):
         index_k_pool_cls=MHATokenToKOnlyPool,
         enable_hisparse: bool = False,
         host_to_device_ratio: int = 2,
+        offload_index_k: bool = False,
+        hisparse_host_tokens: Optional[int] = None,
+        index_replica_size: Optional[int] = None,
+        shared_mha_storage: Any = None,
     ):
         # Do not call super().__init__() — delegate to sub-pools instead.
         self.size = size
         self.page_size = page_size
         self.dtype = dtype
         self.device = device
+        self.offload_index_k = bool(offload_index_k and enable_hisparse)
+        self.hisparse_host_tokens = hisparse_host_tokens
+        self.shared_mha_storage = shared_mha_storage
+        self.shared_blocks = shared_mha_storage
         self.use_minimax_fused_kv_index_store = (
             envs.SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE.get()
         )
@@ -6250,7 +6258,15 @@ class MiniMaxSparseKVPool(KVCache):
         ]
 
         index_dtype = index_dtype if index_dtype is not None else dtype
-        index_pool_size = size * host_to_device_ratio if enable_hisparse else size
+        if enable_hisparse:
+            if shared_mha_storage is not None and local_dense_layer_ids:
+                index_pool_size = int(shared_mha_storage.virtual_tokens(0))
+            elif hisparse_host_tokens is not None:
+                index_pool_size = int(hisparse_host_tokens)
+            else:
+                index_pool_size = size * host_to_device_ratio
+        else:
+            index_pool_size = size
 
         # Split sparse layers by V policy: kv_sparse (index_kv_pool holds K+V) vs
         # k_only_sparse (index_k_pool holds only K; V is never read).
@@ -6281,34 +6297,43 @@ class MiniMaxSparseKVPool(KVCache):
                 HiSparseMHAMainPool,
             )
 
-            self.dense_pool = (
-                main_pool_cls(
-                    size=index_pool_size,
+            if shared_mha_storage is not None and local_dense_layer_ids:
+                self.dense_pool, self.main_pool = shared_mha_storage.build_pools(
+                    dense_layer_ids=local_dense_layer_ids,
+                    sparse_layer_ids=local_sparse_layer_ids,
+                    start_layer=start_layer,
+                    end_layer=end_layer,
+                    enable_memory_saver=enable_memory_saver,
+                )
+            else:
+                self.dense_pool = (
+                    main_pool_cls(
+                        size=index_pool_size,
+                        page_size=page_size,
+                        dtype=dtype,
+                        head_num=head_num,
+                        head_dim=head_dim,
+                        layer_num=len(local_dense_layer_ids),
+                        device=device,
+                        enable_memory_saver=enable_memory_saver,
+                        start_layer=start_layer,
+                        end_layer=start_layer + len(local_dense_layer_ids),
+                    )
+                    if local_dense_layer_ids
+                    else None
+                )
+                self.main_pool = HiSparseMHAMainPool(
+                    size=size,
                     page_size=page_size,
                     dtype=dtype,
                     head_num=head_num,
                     head_dim=head_dim,
-                    layer_num=len(local_dense_layer_ids),
+                    layer_num=len(local_sparse_layer_ids),
                     device=device,
                     enable_memory_saver=enable_memory_saver,
-                    start_layer=start_layer,
-                    end_layer=start_layer + len(local_dense_layer_ids),
+                    start_layer=local_sparse_layer_ids[0],
+                    end_layer=end_layer,
                 )
-                if local_dense_layer_ids
-                else None
-            )
-            self.main_pool = HiSparseMHAMainPool(
-                size=size,
-                page_size=page_size,
-                dtype=dtype,
-                head_num=head_num,
-                head_dim=head_dim,
-                layer_num=len(local_sparse_layer_ids),
-                device=device,
-                enable_memory_saver=enable_memory_saver,
-                start_layer=local_sparse_layer_ids[0],
-                end_layer=end_layer,
-            )
         else:
             self.dense_pool = None
             self.main_pool = main_pool_cls(
@@ -6339,20 +6364,41 @@ class MiniMaxSparseKVPool(KVCache):
             else None
         )
 
-        self.index_k_pool: Optional[MHATokenToKOnlyPool] = (
-            index_k_pool_cls(
+        self.index_k_cache = None
+        if self.offload_index_k and local_k_only_sparse_layer_ids:
+            assert self.index_kv_pool is None, (
+                "MiniMax index-K host offload requires K-only sparse layers "
+                "(disable_index_value on all sparse layers)."
+            )
+            from sglang.srt.layers.attention.minimax_sparse.minimax_index_offload import (
+                MiniMaxIndexKeyCache,
+            )
+
+            self.index_k_pool = None
+            self.index_k_cache = MiniMaxIndexKeyCache(
                 size=index_pool_size,
                 page_size=page_size,
                 dtype=index_dtype,
-                head_num=1,
                 head_dim=idx_head_dim,
-                layer_num=len(local_k_only_sparse_layer_ids),
+                layer_ids=local_k_only_sparse_layer_ids,
                 device=device,
-                enable_memory_saver=enable_memory_saver,
+                replica_size=index_replica_size,
             )
-            if local_k_only_sparse_layer_ids
-            else None
-        )
+        else:
+            self.index_k_pool: Optional[MHATokenToKOnlyPool] = (
+                index_k_pool_cls(
+                    size=index_pool_size,
+                    page_size=page_size,
+                    dtype=index_dtype,
+                    head_num=1,
+                    head_dim=idx_head_dim,
+                    layer_num=len(local_k_only_sparse_layer_ids),
+                    device=device,
+                    enable_memory_saver=enable_memory_saver,
+                )
+                if local_k_only_sparse_layer_ids
+                else None
+            )
 
         if enable_hisparse:
             self.main_pool.model_layer_ids = tuple(local_sparse_layer_ids)
@@ -6361,14 +6407,19 @@ class MiniMaxSparseKVPool(KVCache):
         if self.index_kv_pool is not None:
             self.index_kv_pool.model_layer_ids = tuple(local_kv_sparse_layer_ids)
 
-        self.mem_usage = self.main_pool.mem_usage
-        if self.dense_pool is not None:
-            self.mem_usage += self.dense_pool.mem_usage
+        if shared_mha_storage is not None and self.dense_pool is not None:
+            self.mem_usage = shared_mha_storage.mem_usage
+        else:
+            self.mem_usage = self.main_pool.mem_usage
+            if self.dense_pool is not None:
+                self.mem_usage += self.dense_pool.mem_usage
         if self.index_kv_pool is not None:
             self.mem_usage += self.index_kv_pool.mem_usage
         if self.index_k_pool is not None:
             self.index_k_pool.model_layer_ids = tuple(local_k_only_sparse_layer_ids)
             self.mem_usage += self.index_k_pool.mem_usage
+        if self.index_k_cache is not None:
+            self.mem_usage += self.index_k_cache.mem_usage
 
         # HiCacheController reads these from the top-level KV pool wrapper.
         self.layer_num = main_layer_num
@@ -6464,6 +6515,8 @@ class MiniMaxSparseKVPool(KVCache):
         # so callers that just need K work for both sparse subgroups.
         mapped_id = self.index_k_layer_id_mapping.get(layer_id)
         if mapped_id is not None:
+            if self.index_k_cache is not None:
+                return self.index_k_cache.get_key_buffer(mapped_id)
             return self.index_k_pool.get_key_buffer(mapped_id)
         mapped_id = self.index_kv_layer_id_mapping.get(layer_id)
         if mapped_id is not None:
@@ -6536,6 +6589,9 @@ class MiniMaxSparseKVPool(KVCache):
                 f"sparse group. K-only layers: "
                 f"{list(self.index_k_layer_id_mapping.keys())}"
             )
+        if self.index_k_cache is not None:
+            self.index_k_cache.set_k_buffer(mapped_id, loc, cache_idx_k, k_scale)
+            return
         sub_pool = self.index_k_pool
         if cache_idx_k.dtype != sub_pool.dtype:
             if k_scale is not None:
@@ -6646,12 +6702,21 @@ class MiniMaxSparseKVPool(KVCache):
             )
 
     def get_kv_size_bytes(self):
-        sub_pools = [
-            self.main_pool,
-            self.dense_pool,
-            self.index_kv_pool,
-            self.index_k_pool,
-        ]
+        if self.shared_mha_storage is not None and self.dense_pool is not None:
+            sub_pools = [
+                self.shared_mha_storage,
+                self.index_kv_pool,
+                self.index_k_pool,
+                self.index_k_cache,
+            ]
+        else:
+            sub_pools = [
+                self.main_pool,
+                self.dense_pool,
+                self.index_kv_pool,
+                self.index_k_pool,
+                self.index_k_cache,
+            ]
         sizes = [p.get_kv_size_bytes() for p in sub_pools if p is not None]
         return sum(k for k, _ in sizes), sum(v for _, v in sizes)
 
@@ -6692,9 +6757,18 @@ class MiniMaxSparseKVPool(KVCache):
             self.index_k_layer_id_mapping, key=self.index_k_layer_id_mapping.get
         )
 
+    def get_index_k_state_mem_kinds(self) -> list[str]:
+        if self.index_k_cache is not None:
+            return self.index_k_cache.state_mem_kinds()
+        if self.index_k_pool is not None:
+            return ["VRAM"] * self.index_k_pool.layer_num
+        return []
+
     def get_index_k_state_buf_infos(self):
         # Per-page item_len (MHATokenToKVPool convention); index rows share the
         # main-KV `loc`, so the transfer reuses the same page-ids.
+        if self.index_k_cache is not None:
+            return self.index_k_cache.state_buf_infos()
         pool = self.index_k_pool
         n = pool.layer_num
         data_ptrs = [pool.k_buffer[i].data_ptr() for i in range(n)]

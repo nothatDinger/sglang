@@ -41,6 +41,7 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.attention.dsv4.cpu_indexer import link_index_prediction_layers
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStateList,
@@ -767,9 +768,13 @@ class MiniMaxM3Attention(nn.Module):
         disable_index_value: bool = False,
     ) -> None:
         super().__init__()
+        self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.is_sparse_attention_layer = is_sparse_attention_layer
         self.disable_index_value = is_sparse_attention_layer and disable_index_value
+        self._idx_q_proj: Optional[_FusedQKVIndexProj] = None
+        self.next_index_attention = None
+        self.next_index_crosses_subbatch_split = False
 
         attn_tp_rank = get_parallel().attn_tp_rank
         attn_tp_size = get_parallel().attn_tp_size
@@ -1146,6 +1151,8 @@ class MiniMaxM3Attention(nn.Module):
     def maybe_build_fused_qkv_index(self) -> None:
         if not self._fuse_qkv_index_enabled or self._fused_qkv_index is not None:
             return
+        import copy
+
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         qp, ip = self.qkv_proj, self.index_qkv_proj
@@ -1177,6 +1184,31 @@ class MiniMaxM3Attention(nn.Module):
         self.add_module("fused_qkv_index_proj", holder)
         self._fused_qkv_index = holder
 
+        q_size = self.num_idx_heads * self.idx_head_dim
+        if is_unquant:
+            idx_q_w = holder.weight[
+                self._fused_main_size : self._fused_main_size + q_size
+            ]
+            self._idx_q_proj = _FusedQKVIndexProj(
+                qm,
+                idx_q_w,
+                None,
+                holder.input_size_per_partition,
+                [q_size],
+                holder.orig_dtype,
+            )
+        else:
+            idx_q_w = ip.weight.data[:q_size].contiguous()
+            idx_q_s = ip.weight_scale_inv.data[:q_size].contiguous()
+            self._idx_q_proj = _FusedQKVIndexProj(
+                copy.copy(qm),
+                idx_q_w,
+                idx_q_s,
+                holder.input_size_per_partition,
+                [q_size],
+                holder.orig_dtype,
+            )
+
         # Free the dead originals and drop their quant_method so the loader's
         # post-process loop ignores them (see ``_qm``).
         for m in (qp, ip):
@@ -1185,6 +1217,53 @@ class MiniMaxM3Attention(nn.Module):
                 p = getattr(m, attr, None)
                 if isinstance(p, nn.Parameter):
                     p.data = torch.empty(0, dtype=p.dtype, device=p.data.device)
+
+    def predict_index_query(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Project, Gemma-norm, and rotate ``idx_q`` (`[rows, num_idx_heads, 128]`)
+        for ScoutIndex layer-ahead CPU block-sparse query prediction."""
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        q_size = self.num_idx_heads * self.idx_head_dim
+        if self._idx_q_proj is not None:
+            idx_q = self._idx_q_proj(hidden_states)
+        elif isinstance(self.index_qkv_proj.quant_method, UnquantizedLinearMethod):
+            idx_q = torch.nn.functional.linear(
+                hidden_states, self.index_qkv_proj.weight[:q_size], None
+            )
+        else:
+            idx_qkv, _ = self.index_qkv_proj(hidden_states)
+            idx_q = idx_qkv[:, :q_size].contiguous()
+
+        num_tokens = idx_q.shape[0]
+        if (
+            self._use_fused_qknorm_rope
+            and self.idx_head_dim == 128
+            and self.index_rotary_emb.cos_sin_cache.dtype == torch.float32
+        ):
+            from sglang.kernels.ops.attention.minimax_qknorm_rope import (
+                minimax_qknorm_rope_grouped,
+            )
+
+            minimax_qknorm_rope_grouped(
+                idx_q,
+                [(self.index_q_norm.weight, 0, self.num_idx_heads)],
+                self.index_rotary_emb.cos_sin_cache,
+                positions,
+                self.index_q_norm.variance_epsilon,
+            )
+        else:
+            idx_q = self.index_q_norm(idx_q.reshape(-1, self.idx_head_dim)).reshape(
+                num_tokens, q_size
+            )
+            dummy_k = torch.empty(
+                (num_tokens, self.idx_head_dim),
+                dtype=idx_q.dtype,
+                device=idx_q.device,
+            )
+            idx_q, _ = self.index_rotary_emb(positions, idx_q, dummy_k)
+        return idx_q.reshape(num_tokens, self.num_idx_heads, self.idx_head_dim)
 
     def _qknorm_groups(self):
         weights = (
@@ -1509,7 +1588,17 @@ class MiniMaxM3Attention(nn.Module):
             # index_qkv_proj emits a 2-way [q|k] tensor.
             idx_q, idx_k, idx_v = self._split_index_qkv(idx_qkv)
             idx_q, idx_k = self._index_qk_norm_rope(positions, idx_q, idx_k)
-            inner_state = (q, k, v, idx_q, idx_k, idx_v, forward_batch)
+            inner_state = (
+                q,
+                k,
+                v,
+                idx_q,
+                idx_k,
+                idx_v,
+                forward_batch,
+                hidden_states,
+                positions,
+            )
         else:
             inner_state = (q, k, v, forward_batch)
         return None, forward_batch, inner_state
@@ -1530,7 +1619,17 @@ class MiniMaxM3Attention(nn.Module):
             )
             if aiter_prepared is not None:
                 q, k, v, idx_q, idx_k, idx_v = aiter_prepared
-                inner_state = (q, k, v, idx_q, idx_k, idx_v, forward_batch)
+                inner_state = (
+                    q,
+                    k,
+                    v,
+                    idx_q,
+                    idx_k,
+                    idx_v,
+                    forward_batch,
+                    hidden_states,
+                    positions,
+                )
                 return None, forward_batch, inner_state
 
             if self._combined_qknorm_ok:
@@ -1580,7 +1679,17 @@ class MiniMaxM3Attention(nn.Module):
                     # The backend's `.to(float8_e4m3fn)` is a no-op on these, so
                     # the two Q cast kernels disappear without a backend change.
                     q, idx_q = fp8_q, fp8_idx_q
-                inner_state = (q, k, v, idx_q, idx_k, idx_v, forward_batch)
+                inner_state = (
+                    q,
+                    k,
+                    v,
+                    idx_q,
+                    idx_k,
+                    idx_v,
+                    forward_batch,
+                    hidden_states,
+                    positions,
+                )
                 return None, forward_batch, inner_state
         else:
             qkv, _ = self.qkv_proj(hidden_states)
@@ -1645,7 +1754,17 @@ class MiniMaxM3Attention(nn.Module):
                     positions, q, k, v, idx_q, idx_k, idx_v, forward_batch
                 )
 
-            inner_state = (q, k, v, idx_q, idx_k, idx_v, forward_batch)
+            inner_state = (
+                q,
+                k,
+                v,
+                idx_q,
+                idx_k,
+                idx_v,
+                forward_batch,
+                hidden_states,
+                positions,
+            )
         else:
             if not main_qk_already_normed:
                 q, k = self._qk_norm_rope(positions, q, k)
@@ -1656,7 +1775,17 @@ class MiniMaxM3Attention(nn.Module):
         _, _, inner_state = intermediate_state
 
         if self.is_sparse_attention_layer:
-            q, k, v, idx_q, idx_k, idx_v, forward_batch = inner_state
+            (
+                q,
+                k,
+                v,
+                idx_q,
+                idx_k,
+                idx_v,
+                forward_batch,
+                hidden_states,
+                positions,
+            ) = inner_state
             q = q.view(q.shape[0], self.num_heads, self.head_dim)
             k = k.view(k.shape[0], self.num_kv_heads, self.head_dim)
             v = v.view(v.shape[0], self.num_kv_heads, self.head_dim)
@@ -1664,7 +1793,16 @@ class MiniMaxM3Attention(nn.Module):
             idx_k = idx_k.reshape(idx_k.shape[0], 1, self.idx_head_dim)
             if idx_v is not None:
                 idx_v = idx_v.reshape(idx_v.shape[0], 1, self.idx_head_dim)
-            extra = _hip.sparse_attn_kwargs(self, forward_batch, q) if _is_hip else {}
+            if _is_hip:
+                extra = _hip.sparse_attn_kwargs(self, forward_batch, q)
+            elif not _is_npu and forward_batch.forward_mode.is_decode():
+                extra = {
+                    "owner_attn": self,
+                    "attn_input": hidden_states,
+                    "positions": positions,
+                }
+            else:
+                extra = {}
             idx_o, attn_output = self.attn(
                 q, k, v, forward_batch, idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, **extra
             )
@@ -1875,6 +2013,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        if (
+            not self.self_attn.is_sparse_attention_layer
+            and forward_batch.forward_mode.is_decode()
+        ):
+            prediction = getattr(forward_batch, "index_prediction", None)
+            if prediction is not None:
+                prediction.prefetch_after_hca(self.layer_id)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
@@ -1928,6 +2073,7 @@ class MiniMaxM3Model(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(MiniMaxM3DecoderLayer.stage_facts, config),
         )
+        link_index_prediction_layers(self.layers[self.start_layer : self.end_layer])
         if self.pp_group.is_last_rank:
             if self.use_gemma_norm:
                 self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)

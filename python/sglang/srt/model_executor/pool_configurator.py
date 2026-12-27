@@ -107,6 +107,10 @@ class MemoryPoolConfig:
     # shared mode the *_max_total_num_tokens fields are address spans.
     hisparse_blocks: tuple[int, int, int] | None = None
 
+    # Decoupled logical host token capacity and MiniMax shared MHA block split.
+    hisparse_host_tokens: Optional[int] = None
+    minimax_shared_blocks: tuple[int, int] | None = None
+
     def __post_init__(self):
         if self.max_total_num_tokens <= 0:
             msg = "Not enough memory. Please try to increase --mem-fraction-static."
@@ -632,8 +636,25 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 * head_dim
                 * kv_size
             )
+            from sglang.srt.configs.model_config import use_minimax_index_offload
+
+            hbm_indexer_k_only = num_indexer_k_only
+            if (
+                not kvc.is_draft_worker
+                and num_indexer_kv == 0
+                and use_minimax_index_offload(model_config.hf_config, kvc.server_args)
+            ):
+                device = getattr(kvc, "device", None) or getattr(
+                    kvc.server_args, "device", "cpu"
+                )
+                has_local_first_sparse = bool(
+                    sparse_layer_ids
+                    and sparse_layer_ids[0] in local_sparse_layer_ids
+                    and use_first_csa_gpu(device)
+                )
+                hbm_indexer_k_only = 1 if has_local_first_sparse else 0
             indexer_bytes = (
-                (num_indexer_kv * 2 + num_indexer_k_only)
+                (num_indexer_kv * 2 + hbm_indexer_k_only)
                 * indexer_head_dim
                 * indexer_dtype_size
             )
