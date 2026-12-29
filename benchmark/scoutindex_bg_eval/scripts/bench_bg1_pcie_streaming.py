@@ -51,6 +51,16 @@ class ModelIndexSpec:
 # Per-GPU-rank footprints matching SGLang's MLA + MQA Indexer memory pools (TP=8):
 MODEL_SPECS: list[ModelIndexSpec] = [
     ModelIndexSpec(
+        key="GLM-5.3-Flash",
+        display_name="GLM-5.3-Flash (4:1 Pooled DSA)",
+        sparse_layers_desc="11 DSA + 34 KDA (of 45)",
+        precision_desc="FP8 (128 B + 4 B scale, kpool=4)",
+        num_unique_index_layers=11,
+        compress_ratio=4,
+        index_row_bytes_per_rank=132,
+        hot_kv_mib_per_rank=24.11,
+    ),
+    ModelIndexSpec(
         key="DS-V4-Flash",
         display_name="DeepSeek-V4-Flash (4:1 C4)",
         sparse_layers_desc="21 CSA (of 61)",
@@ -61,16 +71,6 @@ MODEL_SPECS: list[ModelIndexSpec] = [
         hot_kv_mib_per_rank=48.74,
         swa_c128_base_mib_per_rank=15.42,
         c128_mib_per_128k_per_rank=3.40,
-    ),
-    ModelIndexSpec(
-        key="GLM-5.3",
-        display_name="GLM-5.3 (IndexShare DSA)",
-        sparse_layers_desc="39 Unique (78 total)",
-        precision_desc="FP8 (128 B + 4 B scale)",
-        num_unique_index_layers=39,
-        compress_ratio=1,
-        index_row_bytes_per_rank=132,
-        hot_kv_mib_per_rank=203.00,
     ),
     ModelIndexSpec(
         key="DS-V3.2",
@@ -117,13 +117,13 @@ def compute_footprints_and_bw(
         for b in batch_sizes:
             bytes_per_step = b * idx_bytes_per_rank
             req_bw_gbs = (bytes_per_step / gb) / tpot_s
-            req_bw_list.append(round(req_bw_gbs, 1))
+            req_bw_list.append(round(req_bw_gbs + 1e-9, 1))
         bw_models[spec.key] = {
             "required_bw_gbs": req_bw_list,
         }
 
     # Context scaling for DeepSeek-V4-Flash (33K -> 512K, per rank in MiB)
-    dsv4 = MODEL_SPECS[0]
+    dsv4 = next(s for s in MODEL_SPECS if s.key == "DS-V4-Flash")
     ctx_k_list = [33, 64, 128, 256, 512]
     idx_curve, hot_curve, aux_curve = [], [], []
     for ck in ctx_k_list:

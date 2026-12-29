@@ -212,26 +212,42 @@ def plot_fig2_pcie_streaming(data: dict[str, Any], fig_dir: Path, is_ph: bool) -
 
     gen4 = sec["pcie_gen4_peak_gbs"]
     gen5 = sec["pcie_gen5_peak_gbs"]
-    ax.axhline(gen5, color=PALETTE["red"], linestyle="--", linewidth=1.1, zorder=4)
-    ax.axhline(gen4, color=PALETTE["orange"], linestyle=":", linewidth=1.2, zorder=4)
-    pill = dict(boxstyle="round,pad=0.12", facecolor="white", alpha=0.86, edgecolor="none")
+    gen5_8gpu = sec.get(
+        "pcie_gen5_8gpu_numa_local_gbs",
+        sec.get("measured_pcie_h2d", {}).get("all_8gpu_numa_local_per_gpu_gbs_256mib", gen5),
+    )
+    ax.axhline(gen5, color="#7D3C98", linestyle=":", linewidth=1.05, zorder=4)
+    ax.axhline(gen5_8gpu, color=PALETTE["red"], linestyle="--", linewidth=1.2, zorder=4)
+    ax.axhline(gen4, color=PALETTE["orange"], linestyle="-.", linewidth=1.1, zorder=4)
+    pill = dict(boxstyle="round,pad=0.10", facecolor="white", alpha=0.88, edgecolor="none")
     ax.text(
-        len(models) - 0.50,
-        gen5 * 1.16,
-        f"PCIe 5.0 x16 ({gen5:.0f} GB/s)",
-        color=PALETTE["red"],
-        fontsize=6.5,
+        len(models) - 0.48,
+        gen5 * 1.18,
+        f"1-GPU Gen5 ({gen5:.1f} GB/s)",
+        color="#7D3C98",
+        fontsize=6.0,
         fontweight="bold",
         ha="right",
         bbox=pill,
         zorder=5,
     )
     ax.text(
-        len(models) - 0.50,
+        len(models) - 0.48,
+        gen5_8gpu * 0.60,
+        f"8-GPU NUMA-Local ({gen5_8gpu:.1f} GB/s)",
+        color=PALETTE["red"],
+        fontsize=6.1,
+        fontweight="bold",
+        ha="right",
+        bbox=pill,
+        zorder=5,
+    )
+    ax.text(
+        len(models) - 0.48,
         gen4 * 0.56,
         f"PCIe 4.0 x16 ({gen4:.0f} GB/s)",
         color=PALETTE["orange"],
-        fontsize=6.5,
+        fontsize=6.0,
         fontweight="bold",
         ha="right",
         bbox=pill,
@@ -249,7 +265,8 @@ def plot_fig2_pcie_streaming(data: dict[str, Any], fig_dir: Path, is_ph: bool) -
     ax.grid(axis="y", which="major")
     ax.set_axisbelow(True)
     ax.legend(frameon=True, loc="upper left", ncol=3, fontsize=6.8, columnspacing=0.8)
-    maybe_stamp_placeholder(fig, is_ph)
+    sec_ph = bool(sec.get("is_placeholder", is_ph))
+    maybe_stamp_placeholder(fig, sec_ph)
     save_fig(fig, fig_dir, "fig2_pcie_streaming_bw")
 
 
@@ -319,133 +336,160 @@ def plot_bg2_cudagraph_modes(data: dict[str, Any], fig_dir: Path, is_ph: bool) -
 def plot_fig3_cpu_latency(data: dict[str, Any], fig_dir: Path, is_ph: bool) -> None:
     sec = data["bg3_cpu_indexer_latency"]
     batches = sec["batch_sizes"]
+    threads = sec.get("threads_per_rank", 11)
     x = np.arange(len(batches))
-    width = 0.32
+    width = 0.34
 
     n_qkt = np.array(sec["naive_pytorch_unpack_qkt_ms"])
     n_topk = np.array(sec["naive_pytorch_topk_ms"])
+    cpp_fp32 = np.array(sec["cpp_fp32_dot_nth_elem_ms"])
     s_qkt = np.array(sec["scoutindex_amx_qkt_ms"])
     s_topk = np.array(sec["scoutindex_avx512_2phase_topk_ms"])
-    win_avg = np.array(sec["gpu_inter_sparse_window_avg_ms"])
-    gpu_1l = np.array(sec["gpu_single_layer_ms"])
+    gpu_ref = sec.get("gpu_ref_measured_bs8_tp4", {})
+    win_ref = float(gpu_ref.get("gpu_inter_sparse_window_ms", sec["gpu_inter_sparse_window_avg_ms"][0]))
+    gpu1_ref = float(gpu_ref.get("gpu_single_layer_ms", sec["gpu_single_layer_ms"][0]))
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 2.5))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.15, 2.65))
 
-    # Panel (a): Paper §3.3 Figure 3 — Naive CPU Breakdown vs. GPU Maskable Window
-    ax1.bar(
-        x,
-        n_qkt,
-        width=0.46,
-        label="Naive CPU: FP8 Unpack + QK^T",
-        color=PALETTE["orange"],
-        edgecolor="black",
-        linewidth=0.6,
-    )
-    ax1.bar(
-        x,
-        n_topk,
-        width=0.46,
-        bottom=n_qkt,
-        label="Naive CPU: Top-k Selection",
-        color=PALETTE["red"],
-        edgecolor="black",
-        linewidth=0.6,
-    )
-    ax1.plot(
-        x,
-        win_avg,
-        marker="o",
-        markersize=4.5,
-        linewidth=1.5,
-        color=PALETTE["teal"],
-        label="GPU Inter-Sparse Window",
-    )
-    ax1.plot(
-        x,
-        gpu_1l,
-        marker="s",
-        markersize=3.8,
-        linewidth=1.2,
-        linestyle="--",
-        color=PALETTE["navy"],
-        label="GPU 1-Layer Latency",
-    )
-    for xi, tot, wv in zip(x, n_qkt + n_topk, win_avg):
-        ax1.text(
-            xi,
-            tot + max(n_qkt + n_topk) * 0.025,
-            f"{tot/max(wv,1e-6):.0f}x",
-            ha="center",
-            va="bottom",
-            fontsize=6.6,
-            fontweight="bold",
-            color=PALETTE["red"],
-        )
-
-    ax1.set_xticks(x)
-    ax1.set_xticklabels([str(b) for b in batches])
-    ax1.set_xlabel("Decode Batch Size (L=128K, 14 Cores/Rank)")
-    ax1.set_ylabel("Per-CSA-Layer Latency (ms)")
-    ax1.set_title("(a) §3.3 Naive CPU vs. GPU Budget")
-    ax1.set_ylim(0, max(n_qkt + n_topk) * 1.18)
-    ax1.grid(axis="y")
-    ax1.set_axisbelow(True)
-    ax1.legend(frameon=True, loc="upper left", fontsize=6.5)
-
-    # Panel (b): Paper §6 — ScoutIndex AMX + 2-Phase AVX-512 Top-k Zoom-In vs. GPU Window
-    ax2.bar(
+    # Panel (a): Paper §3.3 Figure 3 — Naive CPU Breakdown (log scale) vs. Measured GPU Budgets
+    b1 = ax1.bar(
         x - width / 2,
-        s_qkt,
-        width,
-        label="ScoutIndex: AMX QK^T + LUT",
+        n_qkt,
+        width=width,
+        label="Naive Key Unpack + QK^T",
         color=PALETTE["blue"],
         edgecolor="black",
         linewidth=0.6,
     )
-    ax2.bar(
+    b2 = ax1.bar(
+        x + width / 2,
+        n_topk,
+        width=width,
+        label="torch.topk",
+        color=PALETTE["orange"],
+        edgecolor="black",
+        linewidth=0.6,
+    )
+    ax1.axhline(
+        win_ref,
+        color=PALETTE["red"],
+        linestyle="--",
+        linewidth=1.3,
+        label=f"GPU Maskable Win. ({win_ref:.2f} ms)",
+        zorder=4,
+    )
+    ax1.axhline(
+        gpu1_ref,
+        color=PALETTE["teal"],
+        linestyle="-.",
+        linewidth=1.1,
+        label=f"GPU 1-Layer ({gpu1_ref:.2f} ms)",
+        zorder=4,
+    )
+    for bar, val in zip(b1, n_qkt):
+        lbl = f"{val:.0f}" if val >= 100 else f"{val:.1f}"
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2,
+            val * 1.14,
+            lbl,
+            ha="center",
+            va="bottom",
+            fontsize=5.8,
+        )
+    for bar, val in zip(b2, n_topk):
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2,
+            val * 1.14,
+            f"{val:.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=5.6,
+        )
+
+    ax1.set_yscale("log")
+    ax1.set_ylim(0.10, 5500)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels([str(b) for b in batches])
+    ax1.set_xlabel(f"Per-Rank Batch B (L=128K, {threads} Cores)")
+    ax1.set_ylabel("Per-Layer Latency (ms, log)")
+    ax1.set_title("(a) §3.3 Direct CPU vs. GPU Budget")
+    ax1.grid(axis="y", which="major")
+    ax1.set_axisbelow(True)
+    ax1.legend(frameon=True, loc="upper left", fontsize=5.8, ncol=2, columnspacing=0.6)
+
+    # Panel (b): Paper §6 — ScoutIndex AMX + AVX-512 Top-k vs. C++ FP32 & GPU Window
+    b_cpp = ax2.bar(
         x - width / 2,
+        cpp_fp32,
+        width=width,
+        label="C++ FP32 + nth_element",
+        color=PALETTE["slate"],
+        alpha=0.80,
+        edgecolor="black",
+        linewidth=0.6,
+    )
+    ax2.bar(
+        x + width / 2,
+        s_qkt,
+        width=width,
+        label="ScoutIndex: AMX QK^T + LUT",
+        color=PALETTE["navy"],
+        edgecolor="black",
+        linewidth=0.6,
+    )
+    ax2.bar(
+        x + width / 2,
         s_topk,
-        width,
+        width=width,
         bottom=s_qkt,
-        label="ScoutIndex: 2-Phase AVX-512 Top-k",
+        label="ScoutIndex: AVX-512 Top-k",
         color=PALETTE["mint"],
         edgecolor="black",
         linewidth=0.6,
     )
-    ax2.bar(
-        x + width / 2,
-        win_avg,
-        width,
-        label="GPU Maskable Window (Avg)",
-        color=PALETTE["teal"],
-        alpha=0.85,
-        edgecolor="black",
-        linewidth=0.6,
+    ax2.axhline(
+        win_ref,
+        color=PALETTE["red"],
+        linestyle="--",
+        linewidth=1.3,
+        label=f"GPU Maskable Win. ({win_ref:.2f} ms)",
+        zorder=4,
     )
-    max_win = np.array(sec["gpu_inter_sparse_window_max_3hop_ms"])
-    ax2.plot(
-        x + width / 2,
-        max_win,
-        marker="^",
-        markersize=4.2,
-        linewidth=1.2,
-        linestyle=":",
-        color=PALETTE["darkgray"],
-        label="GPU Window (3-Hop CSA)",
-    )
+    for xi, tot, n_tot in zip(x, s_qkt + s_topk, n_qkt + n_topk):
+        ax2.text(
+            xi + width / 2,
+            tot * 1.18,
+            f"{tot:.2f}\n({n_tot/tot:.0f}x)",
+            ha="center",
+            va="bottom",
+            fontsize=5.4,
+            fontweight="bold",
+            color=PALETTE["teal"],
+        )
+    for bar, val in zip(b_cpp, cpp_fp32):
+        ax2.text(
+            bar.get_x() + bar.get_width() / 2,
+            val * 1.15,
+            f"{val:.1f}" if val >= 1 else f"{val:.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=5.5,
+        )
 
+    ax2.set_yscale("log")
+    ax2.set_ylim(0.05, 1200)
     ax2.set_xticks(x)
     ax2.set_xticklabels([str(b) for b in batches])
-    ax2.set_xlabel("Decode Batch Size (L=128K, 14 Cores/Rank)")
-    ax2.set_ylabel("Per-CSA-Layer Latency (ms)")
-    ax2.set_title("(b) §6 ScoutIndex Fits Inside Window")
-    ax2.set_ylim(0, max(max(s_qkt + s_topk), max(max_win)) * 1.28)
-    ax2.grid(axis="y")
+    ax2.set_xlabel(f"Per-Rank Batch B (L=128K, {threads} Cores)")
+    ax2.set_ylabel("Per-Layer Latency (ms, log)")
+    ax2.set_title("(b) §6 ScoutIndex Speedup vs. Window")
+    ax2.grid(axis="y", which="major")
     ax2.set_axisbelow(True)
-    ax2.legend(frameon=True, loc="upper left", fontsize=6.5)
+    ax2.legend(frameon=True, loc="upper left", fontsize=5.6, ncol=2, columnspacing=0.6)
 
     fig.tight_layout(w_pad=1.6)
-    maybe_stamp_placeholder(fig, is_ph)
+    sec_ph = bool(sec.get("is_placeholder", is_ph))
+    maybe_stamp_placeholder(fig, sec_ph)
     save_fig(fig, fig_dir, "fig3_naive_cpu_latency")
 
 
@@ -529,10 +573,11 @@ def plot_bg4_pred_fidelity(data: dict[str, Any], fig_dir: Path, is_ph: bool) -> 
 # ---------------------------------------------------------------------------
 def plot_fig7_hbm_pools(data: dict[str, Any], fig_dir: Path, is_ph: bool) -> None:
     sec = data["bg5_hbm_pool_imbalance"]
+    sec_ph = bool(sec.get("is_placeholder", is_ph))
     util_map = sec["static_pool_utilization_at_saturation_pct"]
     conc_map = sec["max_admitted_concurrency"]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 2.55))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.05, 2.75))
 
     # Panel (a): Per-Pool HBM Utilization (%) at Admission Saturation
     scenarios = list(util_map.keys())
@@ -546,20 +591,20 @@ def plot_fig7_hbm_pools(data: dict[str, Any], fig_dir: Path, is_ph: bool) -> Non
 
     x1 = np.arange(len(scenarios))
     w1 = 0.24
-    ax1.bar(
+    b_hot = ax1.bar(
         x1 - w1,
         hot_u,
         w1,
-        label="Hot KV (C4) Pool",
+        label="Hot KV (C4)",
         color=PALETTE["orange"],
         edgecolor="black",
         linewidth=0.55,
     )
-    ax1.bar(
+    b_swa = ax1.bar(
         x1,
         swa_u,
         w1,
-        label="SWA Pool",
+        label="SWA",
         color=PALETTE["blue"],
         edgecolor="black",
         linewidth=0.55,
@@ -568,34 +613,33 @@ def plot_fig7_hbm_pools(data: dict[str, Any], fig_dir: Path, is_ph: bool) -> Non
         x1 + w1,
         full_u,
         w1,
-        label="Full (C128) Pool",
+        label="Full (C128)",
         color=PALETTE["teal"],
         edgecolor="black",
         linewidth=0.55,
     )
 
-    for idx, bar in enumerate(b_full):
-        if full_u[idx] < 50:
-            ax1.annotate(
-                f"{100 - full_u[idx]:.0f}% Stranded!",
-                xy=(bar.get_x() + bar.get_width() / 2, full_u[idx] + 2),
-                xytext=(bar.get_x() + bar.get_width() / 2 + 0.16, full_u[idx] + 34),
+    for bars in (b_hot, b_swa, b_full):
+        for bar in bars:
+            h = bar.get_height()
+            ax1.text(
+                bar.get_x() + bar.get_width() / 2,
+                h + 1.8,
+                f"{h:.0f}%",
                 ha="center",
-                fontsize=6.2,
-                fontweight="bold",
-                color=PALETTE["red"],
-                bbox=dict(boxstyle="round,pad=0.14", facecolor="white", alpha=0.90, edgecolor="#E6B0AA", lw=0.5),
-                arrowprops=dict(arrowstyle="->", color=PALETTE["red"], lw=0.85),
+                va="bottom",
+                fontsize=5.6,
             )
 
     ax1.set_xticks(x1)
     ax1.set_xticklabels(short_scen, fontsize=7.4)
-    ax1.set_ylim(0, 118)
+    ax1.set_ylim(0, 134)
+    ax1.set_yticks([0, 25, 50, 75, 100])
     ax1.set_ylabel("Pool HBM Utilization (%)")
     ax1.set_title("(a) Per-Pool Utilization at Saturation")
     ax1.grid(axis="y")
     ax1.set_axisbelow(True)
-    ax1.legend(frameon=True, loc="lower right", fontsize=6.5)
+    ax1.legend(frameon=True, loc="upper center", ncol=3, fontsize=6.2, columnspacing=0.8)
 
     # Panel (b): Max Admitted Concurrency
     workloads = [w.replace(" ", "\n", 1) for w in conc_map["workloads"]]
@@ -627,21 +671,21 @@ def plot_fig7_hbm_pools(data: dict[str, Any], fig_dir: Path, is_ph: bool) -> Non
                 f"{v}{gain}",
                 ha="center",
                 va="bottom",
-                fontsize=6.1,
+                fontsize=6.0,
                 fontweight="bold" if idx == 2 else "normal",
             )
 
     ax2.set_xticks(x2)
     ax2.set_xticklabels(workloads, fontsize=7.2)
-    ax2.set_ylim(0, max_val * 1.44)
+    ax2.set_ylim(0, max_val * 1.42)
     ax2.set_ylabel("Max Admitted Requests")
     ax2.set_title("(b) Max Admitted Decode Concurrency")
     ax2.grid(axis="y")
     ax2.set_axisbelow(True)
-    ax2.legend(frameon=True, loc="upper right", fontsize=6.5)
+    ax2.legend(frameon=True, loc="upper right", fontsize=6.2)
 
     fig.tight_layout(w_pad=1.6)
-    maybe_stamp_placeholder(fig, is_ph)
+    maybe_stamp_placeholder(fig, sec_ph)
     save_fig(fig, fig_dir, "fig7_hbm_pool_imbalance")
 
 
@@ -716,20 +760,23 @@ def write_latex_snippets(data: dict[str, Any], tex_dir: Path) -> None:
 
     t3_rows = []
     for i, b in enumerate(bs_list):
-        if b not in (1, 16, 32, 64):
-            continue
         naive_tot = bg3["naive_pytorch_unpack_qkt_ms"][i] + bg3["naive_pytorch_topk_ms"][i]
-        scout_tot = bg3["scoutindex_amx_qkt_ms"][i] + bg3["scoutindex_avx512_2phase_topk_ms"][i]
-        g1 = bg3["gpu_single_layer_ms"][i]
-        gw = bg3["gpu_inter_sparse_window_avg_ms"][i]
+        cpp_tot = bg3["cpp_fp32_dot_nth_elem_ms"][i]
+        amx_ms = bg3["scoutindex_amx_qkt_ms"][i]
+        tk_ms = bg3["scoutindex_avx512_2phase_topk_ms"][i]
+        scout_tot = amx_ms + tk_ms
+        spd = naive_tot / max(scout_tot, 1e-6)
         t3_rows.append(
-            f"    $B={b}$ & {naive_tot:.2f}\\,ms & {g1:.2f}\\,ms & {gw:.2f}\\,ms & \\textbf{{{scout_tot:.2f}\\,ms}} \\\\"
+            f"    $B = {b}$ & {naive_tot:.2f}\\,ms & {cpp_tot:.2f}\\,ms "
+            f"& \\textbf{{{scout_tot:.2f}\\,ms}} ({amx_ms:.2f} + {tk_ms:.2f}) "
+            f"& \\textbf{{{spd:.1f}$\\times$}} \\\\"
         )
+    t3_tag = " [PLACEHOLDER]" if bg3.get("is_placeholder", data.get("_meta", {}).get("is_placeholder", True)) else ""
     (tex_dir / "tab3_cpu_window_gap.tex").write_text(
-        f"% Auto-generated by plot_bg_figures.py for §6 Table 3{tag}\n"
-        "\\begin{tabular}{@{}lcccc@{}}\n"
+        f"% Auto-generated by plot_bg_figures.py for §6 Table 3{t3_tag}\n"
+        "\\begin{tabular}{@{}lrrrr@{}}\n"
         "  \\toprule\n"
-        "  \\textbf{Batch} & \\textbf{Naive CPU} & \\textbf{GPU 1-Lyr} & \\textbf{Mask Window} & \\textbf{ScoutIndex CPU} \\\\\n"
+        "  \\textbf{Per-Rank $B$} & \\textbf{Naive PyTorch} & \\textbf{C++ FP32} & \\textbf{ScoutIndex (AMX + Top-$k$)} & \\textbf{Speedup} \\\\\n"
         "  \\midrule\n"
         + "\n".join(t3_rows)
         + "\n  \\bottomrule\n\\end{tabular}\n",

@@ -247,22 +247,14 @@ numactl --cpunodebind=0 --membind=0 \
 - **Figure 7b（固定单卡 HBM 预算下的最大准入并发数）**：对比三组系统在 `33K Short Burst` 与 `128K Long Context` 下的最大并发请求数 `max_running_requests`。
 
 #### 执行步骤
-1. **第一步：基于精确 LCM 页几何与单 rank 可用 KV HBM 预算核算理论曲线**
-   ```bash
-   # 默认按单 rank 18.5 GiB KV 预算核算（可根据服务器启动日志打印的实际 HBM budget 调整 --hbm-budget-gb）：
-   python3 benchmark/scoutindex_bg_eval/scripts/calc_bg5_pool_utilization.py \
-       --hbm-budget-gb 18.5 \
-       --short-ctx 33792 \
-       --long-ctx 131072 \
-       --update-json
-   ```
-2. **第二步：启动真实 SGLang 服务捕获 `HiSparsePolicy` 实测准入日志（支持 `--load-format dummy` 快速核验）**
-   分别以相同 `--mem-fraction-static` 启动以下三组配置，并将标准输出重定向到日志文件：
+1. **第一步：启动真实 SGLang 服务捕获三组配置的精确池容量日志（支持 `--load-format dummy` 快速核验，约 10 秒/组）**
+   分别以相同 `--mem-fraction-static` 与相同 TP 规模启动以下三组配置，并将标准输出重定向到日志文件（**注意：切勿在配置 3 中传入较小的 `--max-running-requests`，否则 `HiSparsePolicy.solve()` 会在请求上限处提前截断，无法吃满同等 HBM 预算**）：
    - **配置 1 — HiSparse 原生基线（`Indexer-K` 驻留 GPU + 原有静态比例池 `pool_mode="ratio"`）**：
      ```bash
      SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=1 \
      python3 -m sglang.launch_server \
-         --model-path "$MODEL_PATH" --tp-size 8 --trust-remote-code \
+         --model-path "$MODEL_PATH" --tp-size 4 --trust-remote-code \
+         --load-format dummy --mem-fraction-static 0.8 \
          --enable-hisparse --disable-radix-cache --page-size 256 \
          --hisparse-config '{"top_k":512,"device_buffer_size":1024,"host_to_device_ratio":30,"pool_mode":"ratio"}' \
          2>&1 | tee /tmp/bg5_hisparse_gpu_index.log
@@ -271,7 +263,8 @@ numactl --cpunodebind=0 --membind=0 \
      ```bash
      SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=0 \
      python3 -m sglang.launch_server \
-         --model-path "$MODEL_PATH" --tp-size 8 --trust-remote-code \
+         --model-path "$MODEL_PATH" --tp-size 4 --trust-remote-code \
+         --load-format dummy --mem-fraction-static 0.8 \
          --enable-hisparse --disable-radix-cache --page-size 256 \
          --hisparse-config '{"top_k":512,"device_buffer_size":1024,"host_to_device_ratio":30,"pool_mode":"ratio"}' \
          2>&1 | tee /tmp/bg5_offload_static_ratio.log
@@ -280,16 +273,24 @@ numactl --cpunodebind=0 --membind=0 \
      ```bash
      SGLANG_DISABLE_DSV4_C4_INDEX_OFFLOAD=0 \
      python3 -m sglang.launch_server \
-         --model-path "$MODEL_PATH" --tp-size 8 --trust-remote-code \
+         --model-path "$MODEL_PATH" --tp-size 4 --trust-remote-code \
+         --load-format dummy --mem-fraction-static 0.8 \
          --enable-hisparse --disable-radix-cache --page-size 256 \
          --hisparse-config '{"top_k":512,"device_buffer_size":1024,"pool_mode":"shared","target_context_len":262144,"target_prompt_len":262144,"min_context_len":33792}' \
          2>&1 | tee /tmp/bg5_scoutindex_shared_lcm.log
      ```
-   - **解析 ScoutIndex 共享池启动日志中的真实 HBM 预算、`target_requests` 与 `max_running_requests`（33K 跨池借用并发上限）**：
-     ```bash
-     python3 benchmark/scoutindex_bg_eval/scripts/calc_bg5_pool_utilization.py \
-         --parse-server-log /tmp/bg5_scoutindex_shared_lcm.log
-     ```
+     > **口径说明**：配置 3 的 `Memory pool end` 日志打印的 `swa_size` / `c4_size` / `c4_logical_size` 是同一片共享 LCM 物理块在各逻辑视图上的**最大虚拟地址跨度（virtual address spans）**，并非三个独立物理池容量，不可与配置 1/2 直接做比值；真实物理容量以 `HiSparse sizing ... HBM=<used>/<budget> ... blocks(full,swa,c4)=(...)` 行的 `sum(blocks)` 为准。
+2. **第二步：直接由三组真实日志一键核算 Figure 7a/7b 并写回 JSON（自动校验是否被截断）**
+   ```bash
+   python3 benchmark/scoutindex_bg_eval/scripts/calc_bg5_pool_utilization.py \
+       --model-config "$MODEL_PATH/config.json" \
+       --cfg1-log /tmp/bg5_hisparse_gpu_index.log \
+       --cfg2-log /tmp/bg5_offload_static_ratio.log \
+       --cfg3-log /tmp/bg5_scoutindex_shared_lcm.log \
+       --short-ctx 33792 --long-ctx 131072 --ultra-long-ctx 262144 \
+       --update-json
+   ```
+   （无 GPU 时也可省略 `--cfg{1,2,3}-log`，直接传入 `--hbm-budget-gb` 与 `--layers c128,swa_total,c4` 跑同源解析模型。）
 
 ---
 
