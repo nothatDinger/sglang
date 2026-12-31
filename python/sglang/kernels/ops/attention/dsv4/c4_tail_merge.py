@@ -25,6 +25,8 @@ def _jit_c4_mailbox_ops_module() -> Module:
             ("record_q_begin", "C4MailboxOps::record_q_begin"),
             ("stage_prefetch", "C4MailboxOps::stage_prefetch"),
             ("publish_q_ready", "C4MailboxOps::publish_q_ready"),
+            ("record_refine_q_begin", "C4MailboxOps::record_refine_q_begin"),
+            ("publish_refine_q_ready", "C4MailboxOps::publish_refine_q_ready"),
             ("record_step_timer", "C4MailboxOps::record_step_timer"),
         ],
     )
@@ -64,6 +66,28 @@ def c4_publish_q_ready(
 ) -> None:
     """Publish ``q_ready_seq = step_ctrl[0]`` with ``.sys`` release semantics."""
     _jit_c4_mailbox_ops_module().publish_q_ready(step_ctrl, mailbox_sync, int(slot_idx))
+
+
+def c4_record_refine_q_begin(
+    step_ctrl: torch.Tensor,
+    mailbox_sync: torch.Tensor,
+    slot_idx: int,
+) -> None:
+    """Record ``%globaltimer`` before an exact Stage-2 refine query D2H copy."""
+    _jit_c4_mailbox_ops_module().record_refine_q_begin(
+        step_ctrl, mailbox_sync, int(slot_idx)
+    )
+
+
+def c4_publish_refine_q_ready(
+    step_ctrl: torch.Tensor,
+    mailbox_sync: torch.Tensor,
+    slot_idx: int,
+) -> None:
+    """Publish ``refine_q_ready_seq = step_ctrl[0]`` with ``.sys`` release semantics."""
+    _jit_c4_mailbox_ops_module().publish_refine_q_ready(
+        step_ctrl, mailbox_sync, int(slot_idx)
+    )
 
 
 def c4_record_step_timer(step_ctrl: torch.Tensor, field_idx: int) -> None:

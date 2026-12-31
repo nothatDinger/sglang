@@ -1,0 +1,28 @@
+% [PLACEHOLDER PREVIEW]
+
+\begin{table}[t]
+\centering\small
+\caption{DeepSeek-V4-Flash accuracy on L-Eval (13 open-ended tasks): Exact GPU vs. ScoutIndex (all sparse layers, $\alpha=2$, \texttt{in\_graph}).}
+\label{tab:leval13}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Task} & \textbf{Exact GPU} & \textbf{ScoutIndex ($\alpha=2$)} & \textbf{$\Delta$} \\
+\midrule
+financial\_qa & 44.20 & 44.10 & -0.10 \\
+gov\_report\_summ & 34.80 & 34.70 & -0.10 \\
+legal\_contract\_qa & 46.50 & 46.40 & -0.10 \\
+meeting\_summ & 26.40 & 26.30 & -0.10 \\
+multidoc\_qa & 48.10 & 48.00 & -0.10 \\
+narrative\_qa & 31.50 & 31.40 & -0.10 \\
+natural\_question & 54.30 & 54.20 & -0.10 \\
+news\_summ & 29.70 & 29.70 & +0.00 \\
+paper\_assistant & 41.20 & 41.00 & -0.20 \\
+patent\_summ & 32.90 & 32.80 & -0.10 \\
+review\_summ & 27.60 & 27.50 & -0.10 \\
+scientific\_qa & 45.80 & 45.70 & -0.10 \\
+tv\_show\_summ & 24.30 & 24.20 & -0.10 \\
+\midrule
+\textbf{Average (13 Tasks)} & \textbf{37.48} & \textbf{37.38} & \textbf{-0.10} \\
+\bottomrule
+\end{tabular}
+\end{table}

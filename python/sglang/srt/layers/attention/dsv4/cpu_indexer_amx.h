@@ -294,6 +294,90 @@ worker(const PackedQuery &packed, const float *weights, const Keys &keys,
   _tile_release();
 }
 
+// Stage-2 exact re-ranking AMX scorer over contiguous L2-resident pre-packed
+// candidate tiles [num_tiles, 16, groups, 16] (zero page-table indirection).
+template <bool FP4, class PrepackKeys, class PrepackScales>
+C4_TILE void worker_prepacked(const PackedQuery &packed, const float *weights,
+                              const PrepackKeys &keys,
+                              const PrepackScales &scales, int64_t length,
+                              int heads, const float *lut, float *scores,
+                              int64_t begin, int64_t end) {
+  _tile_loadconfig(&config);
+  for (int64_t tile = begin; tile < end; ++tile) {
+    const int64_t pf_tile = tile + 2;
+    if (pf_tile < end) {
+      const auto pf_k = keys[pf_tile];
+      const auto pf_s = scales[pf_tile];
+      _mm_prefetch(reinterpret_cast<const char *>(pf_s[0].data()), _MM_HINT_T0);
+      const char *base = reinterpret_cast<const char *>(pf_k[0][0].data());
+      for (int off = 0; off < (FP4 ? 1024 : 2048); off += 64)
+        _mm_prefetch(base + off, _MM_HINT_T0);
+    }
+    const auto keys16 = keys[tile];
+    const auto sf = scales[tile];
+    const int valid = std::min<int64_t>(16, length - tile * 16);
+    alignas(64) uint16_t block[16][128];
+    for (int t = 0; t < valid; ++t) {
+      const auto row = keys16[t];
+      for (int g = 0; g < 4; ++g) {
+        __m512i v;
+        if constexpr (FP4) {
+          v = decode_fp4(_mm_loadu_si128((const __m128i *)row[g].data()),
+                         sf[t][g], lut);
+        } else {
+          const auto bytes =
+              _mm256_loadu_si256((const __m256i *)row[g * 2].data());
+          v = decode_fp8(bytes, packed.lut);
+        }
+        _mm512_store_si512(block[t] + 32 * g, v);
+      }
+    }
+    if (valid < 16)
+      std::memset(block[valid], 0, (16 - valid) * sizeof(block[0]));
+
+    asm volatile("" ::: "memory");
+    _tile_zero(0);
+    _tile_zero(1);
+    if (heads == 64) {
+      _tile_zero(2);
+      _tile_zero(3);
+    }
+    for (int d = 0; d < 128; d += 32) {
+      _tile_loadd(4, &block[0][d], 256);
+      _tile_loadd(5, packed.pairs[0][d / 2], 64);
+      _tile_loadd(6, packed.pairs[1][d / 2], 64);
+      _tile_dpbf16ps(0, 4, 5);
+      _tile_dpbf16ps(1, 4, 6);
+      if (heads == 64) {
+        _tile_loadd(5, packed.pairs[2][d / 2], 64);
+        _tile_loadd(6, packed.pairs[3][d / 2], 64);
+        _tile_dpbf16ps(2, 4, 5);
+        _tile_dpbf16ps(3, 4, 6);
+      }
+    }
+    alignas(64) float dots[16][64];
+    _tile_stored(0, &dots[0][0], 256);
+    _tile_stored(1, &dots[0][16], 256);
+    if (heads == 64) {
+      _tile_stored(2, &dots[0][32], 256);
+      _tile_stored(3, &dots[0][48], 256);
+    }
+    for (int t = 0; t < valid; ++t) {
+      __m512 total = _mm512_setzero_ps();
+      for (int h = 0; h < heads; h += 16) {
+        const auto relu =
+            _mm512_max_ps(_mm512_setzero_ps(), _mm512_load_ps(dots[t] + h));
+        total = _mm512_fmadd_ps(relu, _mm512_loadu_ps(weights + h), total);
+      }
+      float score = _mm512_reduce_add_ps(total);
+      if constexpr (!FP4)
+        score *= sf[t][0];
+      scores[16 * tile + t] = score;
+    }
+  }
+  _tile_release();
+}
+
 // The caller reports failures after the team joins. A failed worker never
 // runs a tile instruction, including when it joins an existing OpenMP pool.
 inline bool check_worker(std::string &failure) {

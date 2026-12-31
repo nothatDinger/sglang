@@ -47,9 +47,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def link_index_prediction_layers(layers, *, subbatch_start=None):
+def link_index_prediction_layers(
+    layers, *, subbatch_start=None, shadow_only: bool = False
+):
     """Link consecutive local layers that compute a fresh decode TopK."""
     previous = None
+    csa_ordinal = 0
     for layer in layers:
         attn = layer.self_attn
         indexer = getattr(attn, "indexer", None)
@@ -59,13 +62,20 @@ def link_index_prediction_layers(layers, *, subbatch_start=None):
             or getattr(attn, "compress_ratio", 4) != 4  # DeepSeek V4 CSA
         ):
             continue
+        indexer.csa_idx = csa_ordinal
+        indexer.prev_csa_layer_id = (
+            previous.layer_id if previous is not None else -1
+        )
+        csa_ordinal += 1
         if previous is not None:
-            previous.next_index_attention = weakref.ref(attn)
-            if (
-                subbatch_start is not None
-                and previous.layer_id < subbatch_start <= attn.layer_id
-            ):
-                previous.next_index_crosses_subbatch_split = True
+            previous.shadow_next_index_attention = weakref.ref(attn)
+            if not shadow_only:
+                previous.next_index_attention = weakref.ref(attn)
+                if (
+                    subbatch_start is not None
+                    and previous.layer_id < subbatch_start <= attn.layer_id
+                ):
+                    previous.next_index_crosses_subbatch_split = True
         previous = indexer
 
 
@@ -100,6 +110,11 @@ class IndexPrediction:
     mailbox_slot: int | None = None
     d2h_done: torch.Event | None = None
     kv_prefetch_done: torch.Event | None = None
+    # Two-stage exact refinement fields (populated only when refine_alpha > 1.0).
+    exact_operands: tuple[IndexerQuery, torch.Tensor] | None = None
+    refine_alpha: float = 1.0
+    refine_d2h_done: torch.Event | None = None
+    csa_idx: int = -1
 
     @staticmethod
     def take(batch, layer_id: int) -> IndexPrediction | None:
@@ -553,6 +568,7 @@ class CPUDecodeIndexer:
         in_graph_chain: tuple[tuple[int, float, bool], ...],
         fp8_dtype: torch.dtype,
         preshuffle: bool,
+        refine_alphas: tuple[float, ...] | None = None,
     ) -> None:
         rows = slice(0, out_shape[0])
         local_rows = out_shape[0]
@@ -583,6 +599,7 @@ class CPUDecodeIndexer:
             fp8_dtype=fp8_dtype,
             preshuffle=preshuffle,
             use_amx=self.use_amx,
+            refine_alphas=refine_alphas,
         )
 
     def bind_gpu_first_in_graph(
@@ -597,6 +614,7 @@ class CPUDecodeIndexer:
         in_graph_chain: tuple[tuple[int, float, bool], ...],
         fp8_dtype: torch.dtype = torch.float8_e4m3fn,
         preshuffle: bool = False,
+        refine_alphas: tuple[float, ...] | None = None,
     ) -> None:
         """Bind mailbox workspace for GPU-resident L0 without splitting the CUDA graph."""
         if self._in_graph_ws is None:
@@ -609,6 +627,7 @@ class CPUDecodeIndexer:
                     in_graph_chain,
                     fp8_dtype,
                     preshuffle,
+                    refine_alphas=refine_alphas,
                 )
         self._gpu_first_spec = (layer_id, int(num_reqs), int(out_shape[1]))
         if get_breakable_capture_recorder() is not None or self._kicked_in_prepare:
@@ -636,6 +655,7 @@ class CPUDecodeIndexer:
         in_graph_chain: tuple[tuple[int, float, bool], ...] | None = None,
         fp8_dtype: torch.dtype = torch.float8_e4m3fn,
         preshuffle: bool = False,
+        refine_alphas: tuple[float, ...] | None = None,
     ) -> None:
         del layer_id, num_reqs, prediction
         if in_graph_chain:
@@ -647,6 +667,7 @@ class CPUDecodeIndexer:
                 in_graph_chain,
                 fp8_dtype,
                 preshuffle,
+                refine_alphas=refine_alphas,
             )
 
     @eager_on_graph(on_capture=_stage_query_on_capture)
@@ -664,6 +685,7 @@ class CPUDecodeIndexer:
         in_graph_chain: tuple[tuple[int, float, bool], ...] | None = None,
         fp8_dtype: torch.dtype = torch.float8_e4m3fn,
         preshuffle: bool = False,
+        refine_alphas: tuple[float, ...] | None = None,
     ) -> None:
         if in_graph_chain and self._in_graph_ws is None:
             self._ensure_in_graph_workspace(
@@ -674,6 +696,7 @@ class CPUDecodeIndexer:
                 in_graph_chain,
                 fp8_dtype,
                 preshuffle,
+                refine_alphas=refine_alphas,
             )
         if in_graph_chain and getattr(pool, "gpu_csa_layer_id", None) == layer_id:
             # Start the worker before the GPU-only segment. Slot 0 publishes
@@ -867,6 +890,30 @@ class CPUDecodeIndexer:
             q_ready=prediction.d2h_done,
         )
 
+    def stage_refine_query_in_graph(
+        self,
+        prediction: IndexPrediction,
+        q_exact: IndexerQuery,
+        weights_exact: torch.Tensor,
+        out_shape: tuple[int, int],
+    ) -> None:
+        """Stage exact target-layer (Q, w) to the Stage-2 mailbox slot inside the graph."""
+        ws = self._in_graph_ws
+        assert ws is not None and prediction.mailbox_slot is not None
+        rows = slice(0, out_shape[0])
+        shard = self._shard_for(out_shape[0])
+        if shard is not None:
+            rows = shard.local_rows(out_shape[0])
+        prediction.exact_operands = (q_exact, weights_exact)
+        prediction.refine_d2h_done = ws.stage_refine_query_d2h(
+            prediction.mailbox_slot,
+            q_exact,
+            weights_exact,
+            rows,
+            record_stream=(get_breakable_capture_recorder() is None),
+            emit_event=True,
+        )
+
     def write_topk_in_graph(
         self,
         out: torch.Tensor,
@@ -882,11 +929,18 @@ class CPUDecodeIndexer:
         assert ws is not None and prediction.mailbox_slot is not None
         assert prediction.operands is not None
         slot_idx = prediction.mailbox_slot
-        q, weights = prediction.operands
+        q, weights = (
+            prediction.exact_operands
+            if prediction.exact_operands is not None
+            else prediction.operands
+        )
         main_stream = get_current_stream(out.device)
         if prediction.d2h_done is not None:
             main_stream.wait_event(prediction.d2h_done)
             prediction.d2h_done = None
+        if prediction.refine_d2h_done is not None:
+            main_stream.wait_event(prediction.refine_d2h_done)
+            prediction.refine_d2h_done = None
         if is_last_csa:
             main_stream.wait_stream(_query_copy_stream(out.device))
 
@@ -920,6 +974,7 @@ class CPUDecodeIndexer:
             num_local_tokens=self.num_local_tokens,
         )
         prediction.operands = None
+        prediction.exact_operands = None
         if shard is not None:
             shard.gather_into(out, local)
         # Join this layer only, after the final IDs are known. The side
@@ -929,6 +984,146 @@ class CPUDecodeIndexer:
             prediction.kv_prefetch_done = None
         if is_last_csa and get_breakable_capture_recorder() is None:
             ws.record_step_done(main_stream)
+
+    def _run_eager_two_stage_refine(
+        self,
+        pending: _CPUIndexQuery,
+        prediction: IndexPrediction,
+        out_shape: tuple[int, int],
+        *,
+        fp8_dtype: torch.dtype,
+        preshuffle: bool,
+        weight_scale: float,
+    ) -> torch.Tensor:
+        """Eager two-stage CPU refinement using the exact same C++ Stage-1/Stage-2 kernels."""
+        import math
+
+        result = torch.full(
+            out_shape,
+            -1,
+            device="cpu",
+            dtype=torch.int32,
+            pin_memory=pending.pin_memory,
+        )
+        topk = int(out_shape[1])
+        local_rows = int(out_shape[0])
+        for row, length in enumerate(pending.lengths):
+            if length <= topk:
+                torch.arange(length, device="cpu", out=result[row, :length])
+        if not pending.rows:
+            return result
+
+        if pending.query_ready is not None:
+            pending.query_ready.synchronize()
+        if pending._writes_done is not None:
+            pending._writes_done.synchronize()
+
+        payload, split_scales = pending.host_buffers
+        fp4 = isinstance(pending.q, tuple)
+        q_pred_f32 = _dequantize_query(pending.q, fp8_dtype, split_scales is not None)
+        w_pred_f32 = (
+            pending.weights.float().reshape(q_pred_f32.shape[:2]).contiguous()
+        )
+        assert prediction.exact_operands is not None
+        q_ex_raw, w_ex_raw = prediction.exact_operands
+        row_slice = self.row_slice
+        if isinstance(q_ex_raw, tuple):
+            q_ex_local = (
+                q_ex_raw[0][row_slice].detach().cpu(),
+                q_ex_raw[1][row_slice].detach().cpu(),
+            )
+        else:
+            q_ex_local = q_ex_raw[row_slice].detach().cpu()
+        w_ex_local = w_ex_raw[row_slice].detach().cpu()
+        q_exact_f32 = _dequantize_query(q_ex_local, fp8_dtype, split_scales is not None)
+        w_exact_f32 = w_ex_local.float().reshape(q_exact_f32.shape[:2]).contiguous()
+        if split_scales is not None:
+            w_pred_f32 = w_pred_f32 * weight_scale
+            w_exact_f32 = w_exact_f32 * weight_scale
+
+        keys, scales = index_key_views(
+            payload, split_scales, self.page_size, fp4, preshuffle
+        )
+        values = _value_table(None if fp4 else fp8_dtype)
+        kernel = _select_mailbox_kernel(self.use_amx, int(q_pred_f32.size(1)))
+        pt_local = self.page_table[row_slice].contiguous()
+        if pt_local.size(0) < local_rows:
+            padded = torch.zeros(
+                (local_rows, max(1, pt_local.size(1))), dtype=torch.int32, device="cpu"
+            )
+            padded[: pt_local.size(0), : pt_local.size(1)].copy_(pt_local)
+            pt_local = padded
+
+        dirty_meta = torch.zeros((local_rows, 4), dtype=torch.int32, device="cpu")
+        for r, length in enumerate(pending.lengths):
+            dirty_meta[r, 0] = int(length)
+
+        max_cand = max(topk, int(math.ceil(float(prediction.refine_alpha) * topk)))
+        groups = 4 if fp4 else 8
+        max_tiles = (max_cand + 15) // 16
+        prepack_keys = torch.empty(
+            (local_rows, max_tiles, 16, groups, 16), dtype=torch.uint8, device="cpu"
+        )
+        prepack_scales = torch.empty(
+            (local_rows, max_tiles, 16, 4 if fp4 else 1),
+            dtype=torch.uint8 if fp4 else torch.float32,
+            device="cpu",
+        )
+        cand_pos = torch.empty((local_rows, max_cand), dtype=torch.int32, device="cpu")
+        cand_counts = torch.zeros((local_rows,), dtype=torch.int32, device="cpu")
+        out_scores = torch.empty((local_rows, topk), dtype=torch.float32, device="cpu")
+
+        stage1_fn = (
+            kernel.fp4_stage1_shortlist_prepack
+            if fp4
+            else kernel.fp8_stage1_shortlist_prepack
+        )
+        stage2_fn = (
+            kernel.fp4_stage2_refine_prepacked
+            if fp4
+            else kernel.fp8_stage2_refine_prepacked
+        )
+        stage1_fn(
+            q_pred_f32,
+            w_pred_f32,
+            keys,
+            scales,
+            pt_local,
+            dirty_meta,
+            values,
+            self.num_threads,
+            max_cand,
+            prepack_keys,
+            prepack_scales,
+            cand_pos,
+            cand_counts,
+            result,
+            self.use_amx,
+            self.use_avx512_topk,
+            self.use_batch,
+            self.num_init_tokens,
+            self.num_local_tokens,
+            False,
+        )
+        stage2_fn(
+            q_exact_f32,
+            w_exact_f32,
+            prepack_keys,
+            prepack_scales,
+            cand_pos,
+            cand_counts,
+            dirty_meta,
+            values,
+            self.num_threads,
+            result,
+            out_scores,
+            self.use_amx,
+            self.use_avx512_topk,
+            self.num_init_tokens,
+            self.num_local_tokens,
+            False,
+        )
+        return result
 
     @eager_on_graph
     @profile_method("c4_index.local_topk", nvtx_enabled=NVTX_FORWARD_ENABLED)
@@ -995,7 +1190,25 @@ class CPUDecodeIndexer:
         if timing is not None:
             score_started = perf_counter_ns()
             timing.data["next_stage_ms"] = (score_started - started) * 1e-6
-        if prediction is None:
+        if (
+            prediction is not None
+            and prediction.refine_alpha > 1.0
+            and prediction.exact_operands is not None
+        ):
+            if prediction.history is not None:
+                prediction.history.result()
+                prediction.history = None
+            prediction.score_at_target = None
+            indices = self._run_eager_two_stage_refine(
+                pending,
+                prediction,
+                tuple(out.shape),
+                fp8_dtype=fp8_dtype,
+                preshuffle=preshuffle,
+                weight_scale=weight_scale,
+            )
+            prediction.exact_operands = None
+        elif prediction is None:
             finish = pending.score_history(
                 self.page_table[self.row_slice],
                 page_size=self.page_size,
@@ -1007,6 +1220,7 @@ class CPUDecodeIndexer:
                 num_init_tokens=self.num_init_tokens,
                 num_local_tokens=self.num_local_tokens,
             )
+            indices = finish()
         else:
             score, prediction.score_at_target = prediction.score_at_target, None
             history, prediction.history = prediction.history, None
@@ -1023,7 +1237,7 @@ class CPUDecodeIndexer:
                 )
                 with forward_nvtx_range(name):
                     finish = history.result()
-        indices = finish()
+            indices = finish()
         # The next GPU segment consumes this buffer at its captured address.
         with forward_nvtx_range("c4_index.submit_indices"):
             if timing is not None:
@@ -1617,6 +1831,7 @@ class _C4MailboxWorkspace:
         preshuffle: bool,
         kernel_mod: ModuleType,
         worker: Any,
+        refine_alphas: tuple[float, ...] | None = None,
     ):
         from sglang.srt.mem_cache.pool_host.common import alloc_mapped_host_buffer
 
@@ -1634,6 +1849,12 @@ class _C4MailboxWorkspace:
         self.fp4 = fp4
         self.w_dtype = w_dtype
         self.layer_ids = tuple(lid for lid, _, _ in chain)
+        self.refine_alphas = (
+            tuple(float(a) for a in refine_alphas)
+            if refine_alphas is not None
+            else (1.0,) * self.num_layers
+        )
+        assert len(self.refine_alphas) == self.num_layers
         self.last_kicked_seq = 0
         self.prev_step_done_event: torch.cuda.Event | None = None
 
@@ -1658,6 +1879,9 @@ class _C4MailboxWorkspace:
         self.in_q_host: list[torch.Tensor] = []
         self.in_q_scales_host: list[torch.Tensor | None] = []
         self.in_weights_host: list[torch.Tensor] = []
+        self.in_q_exact_host: list[torch.Tensor | None] = []
+        self.in_q_exact_scales_host: list[torch.Tensor | None] = []
+        self.in_weights_exact_host: list[torch.Tensor | None] = []
         self.hist_indices_host: list[torch.Tensor] = []
         self.hist_indices_dev: list[torch.Tensor] = []
         self.hist_scores_host: list[torch.Tensor] = []
@@ -1719,9 +1943,47 @@ class _C4MailboxWorkspace:
                 h_idx_h,
                 h_val_h,
             )
+            alpha = self.refine_alphas[slot_idx]
+            if alpha > 1.0:
+                in_q_ex = torch.empty(
+                    (local_rows, heads, q_cols),
+                    dtype=torch.uint8,
+                    device="cpu",
+                    pin_memory=pin,
+                )
+                in_qs_ex = (
+                    torch.empty(
+                        (local_rows, heads, 4),
+                        dtype=torch.uint8,
+                        device="cpu",
+                        pin_memory=pin,
+                    )
+                    if fp4
+                    else None
+                )
+                in_w_ex = torch.empty(
+                    (local_rows, heads),
+                    dtype=w_dtype,
+                    device="cpu",
+                    pin_memory=pin,
+                )
+                self.plan.configure_layer_refine(
+                    slot_idx,
+                    float(alpha),
+                    in_q_ex,
+                    in_qs_ex,
+                    in_w_ex,
+                )
+            else:
+                in_q_ex = None
+                in_qs_ex = None
+                in_w_ex = None
             self.in_q_host.append(in_q)
             self.in_q_scales_host.append(in_qs)
             self.in_weights_host.append(in_w)
+            self.in_q_exact_host.append(in_q_ex)
+            self.in_q_exact_scales_host.append(in_qs_ex)
+            self.in_weights_exact_host.append(in_w_ex)
             self.hist_indices_host.append(h_idx_h)
             self.hist_indices_dev.append(h_idx_d)
             self.hist_scores_host.append(h_val_h)
@@ -1783,6 +2045,47 @@ class _C4MailboxWorkspace:
         self.step_ctrl_host[3] = 0
         return _MailboxStep(step_seq, has_scored, pt_local)
 
+    def _copy_query_into_host_buffers(
+        self,
+        q: IndexerQuery,
+        weights: torch.Tensor,
+        row_slice: slice,
+        q_dst: torch.Tensor,
+        qs_dst: torch.Tensor | None,
+        w_dst: torch.Tensor,
+        copy_stream: torch.Stream,
+        record_stream: bool,
+    ) -> None:
+        valid_rows = max(0, int(row_slice.stop) - int(row_slice.start))
+        if valid_rows <= 0:
+            return
+        if self.fp4:
+            assert isinstance(q, tuple)
+            q_p, q_s = q
+            q_dst[:valid_rows].copy_(q_p[row_slice].view(torch.uint8), non_blocking=True)
+            assert qs_dst is not None
+            qs_dst[:valid_rows].copy_(
+                q_s[row_slice]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(valid_rows, self.heads, 4),
+                non_blocking=True,
+            )
+            if record_stream:
+                q_p.record_stream(copy_stream)
+                q_s.record_stream(copy_stream)
+        else:
+            assert isinstance(q, torch.Tensor)
+            q_dst[:valid_rows].copy_(q[row_slice].view(torch.uint8), non_blocking=True)
+            if record_stream:
+                q.record_stream(copy_stream)
+        w_sub = weights[row_slice].reshape(valid_rows, self.heads)
+        if w_sub.dtype != self.w_dtype:
+            w_sub = w_sub.to(self.w_dtype)
+        w_dst[:valid_rows].copy_(w_sub, non_blocking=True)
+        if record_stream:
+            weights.record_stream(copy_stream)
+
     def stage_query_d2h(
         self,
         slot_idx: int,
@@ -1801,47 +2104,67 @@ class _C4MailboxWorkspace:
         device_module = torch.get_device_module(self.device)
         copy_stream = _query_copy_stream(self.device)
         copy_stream.wait_stream(get_current_stream(self.device))
-        valid_rows = max(0, int(row_slice.stop) - int(row_slice.start))
         with (
             forward_nvtx_range("c4_index.submit_query_mailbox"),
             device_module.stream(copy_stream),
         ):
             c4_record_q_begin(self.step_ctrl_dev, self.mailbox_sync_dev, slot_idx)
-            if valid_rows > 0:
-                if self.fp4:
-                    assert isinstance(q, tuple)
-                    q_p, q_s = q
-                    self.in_q_host[slot_idx][:valid_rows].copy_(
-                        q_p[row_slice].view(torch.uint8), non_blocking=True
-                    )
-                    qs_dst = self.in_q_scales_host[slot_idx]
-                    assert qs_dst is not None
-                    qs_dst[:valid_rows].copy_(
-                        q_s[row_slice]
-                        .contiguous()
-                        .view(torch.uint8)
-                        .reshape(valid_rows, self.heads, 4),
-                        non_blocking=True,
-                    )
-                    if record_stream:
-                        q_p.record_stream(copy_stream)
-                        q_s.record_stream(copy_stream)
-                else:
-                    assert isinstance(q, torch.Tensor)
-                    self.in_q_host[slot_idx][:valid_rows].copy_(
-                        q[row_slice].view(torch.uint8), non_blocking=True
-                    )
-                    if record_stream:
-                        q.record_stream(copy_stream)
-                w_sub = weights[row_slice].reshape(valid_rows, self.heads)
-                if w_sub.dtype != self.w_dtype:
-                    w_sub = w_sub.to(self.w_dtype)
-                self.in_weights_host[slot_idx][:valid_rows].copy_(
-                    w_sub, non_blocking=True
-                )
-                if record_stream:
-                    weights.record_stream(copy_stream)
+            self._copy_query_into_host_buffers(
+                q,
+                weights,
+                row_slice,
+                self.in_q_host[slot_idx],
+                self.in_q_scales_host[slot_idx],
+                self.in_weights_host[slot_idx],
+                copy_stream,
+                record_stream,
+            )
             c4_publish_q_ready(self.step_ctrl_dev, self.mailbox_sync_dev, slot_idx)
+            return copy_stream.record_event() if emit_event else None
+
+    def stage_refine_query_d2h(
+        self,
+        slot_idx: int,
+        q_exact: IndexerQuery,
+        weights_exact: torch.Tensor,
+        row_slice: slice,
+        *,
+        record_stream: bool,
+        emit_event: bool,
+    ) -> torch.Event | None:
+        from sglang.kernels.ops.attention.dsv4.c4_tail_merge import (
+            c4_publish_refine_q_ready,
+            c4_record_refine_q_begin,
+        )
+
+        q_dst = self.in_q_exact_host[slot_idx]
+        w_dst = self.in_weights_exact_host[slot_idx]
+        assert q_dst is not None and w_dst is not None, (
+            f"Stage-2 exact mailbox not allocated for slot {slot_idx}"
+        )
+        device_module = torch.get_device_module(self.device)
+        copy_stream = _query_copy_stream(self.device)
+        copy_stream.wait_stream(get_current_stream(self.device))
+        with (
+            forward_nvtx_range("c4_index.submit_refine_query_mailbox"),
+            device_module.stream(copy_stream),
+        ):
+            c4_record_refine_q_begin(
+                self.step_ctrl_dev, self.mailbox_sync_dev, slot_idx
+            )
+            self._copy_query_into_host_buffers(
+                q_exact,
+                weights_exact,
+                row_slice,
+                q_dst,
+                self.in_q_exact_scales_host[slot_idx],
+                w_dst,
+                copy_stream,
+                record_stream,
+            )
+            c4_publish_refine_q_ready(
+                self.step_ctrl_dev, self.mailbox_sync_dev, slot_idx
+            )
             return copy_stream.record_event() if emit_event else None
 
     def kick(
@@ -1914,6 +2237,7 @@ class _C4MailboxWorkspace:
                     preceding_ms=lead_ms + gpu_ms,
                     gpu_segment_ms=gpu_ms,
                     d2h_ms=0.0,
+                    refine_d2h_ms=0.0,
                     h2d_ms=0.0,
                     cpu_ms=0.0,
                     gap_ms=0.0,
@@ -1925,6 +2249,8 @@ class _C4MailboxWorkspace:
             sync_row = self.mailbox_sync_host[p]
             q_begin_ns = int(sync_row[1].item()) & mask64
             q_end_ns = int(sync_row[2].item()) & mask64
+            ref_q_begin_ns = int(sync_row[4].item()) & mask64
+            ref_q_end_ns = int(sync_row[5].item()) & mask64
             wait_enter_ns = int(sync_row[9].item()) & mask64
             wait_exit_ns = int(sync_row[10].item()) & mask64
             merge_done_ns = int(sync_row[11].item()) & mask64
@@ -1950,6 +2276,14 @@ class _C4MailboxWorkspace:
                 if has_rows and q_begin_ns and q_end_ns >= q_begin_ns
                 else 0.0
             )
+            refine_d2h_ms = (
+                ((ref_q_end_ns - ref_q_begin_ns) & mask64) * 1e-6
+                if has_rows
+                and self.refine_alphas[p] > 1.0
+                and ref_q_begin_ns
+                and ref_q_end_ns >= ref_q_begin_ns
+                else 0.0
+            )
             entry = dict(host_stats[p])
             entry.update(
                 predicted=True,
@@ -1961,6 +2295,7 @@ class _C4MailboxWorkspace:
                 gap_ms=gap_ms,
                 h2d_ms=h2d_ms,
                 d2h_ms=d2h_ms,
+                refine_d2h_ms=refine_d2h_ms,
             )
             out_layers.append(entry)
             prev_done_ns = merge_done_ns
@@ -1990,12 +2325,18 @@ def _get_mailbox_workspace(
     fp8_dtype: torch.dtype,
     preshuffle: bool,
     use_amx: bool,
+    refine_alphas: tuple[float, ...] | None = None,
 ) -> _C4MailboxWorkspace:
     dev = torch.device(device)
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     dev = torch.device("cuda", dev_idx)
     kernel_mod = _select_mailbox_kernel(use_amx, heads)
     worker = _shared_mailbox_worker(dev_idx, kernel_mod)
+    alphas_key = (
+        tuple(float(a) for a in refine_alphas)
+        if refine_alphas is not None
+        else (1.0,) * len(chain)
+    )
     key = (
         dev_idx,
         id(pool),
@@ -2010,6 +2351,7 @@ def _get_mailbox_workspace(
         fp8_dtype,
         preshuffle,
         id(kernel_mod),
+        alphas_key,
     )
     with _MAILBOX_LOCK:
         ws = _MAILBOX_WORKSPACES.get(key)
@@ -2030,6 +2372,7 @@ def _get_mailbox_workspace(
         preshuffle=preshuffle,
         kernel_mod=kernel_mod,
         worker=worker,
+        refine_alphas=alphas_key,
     )
     with _MAILBOX_LOCK:
         _MAILBOX_WORKSPACES[key] = ws

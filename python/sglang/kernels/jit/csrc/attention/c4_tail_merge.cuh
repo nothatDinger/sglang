@@ -35,11 +35,15 @@ inline constexpr int32_t kL0CopiedTimerIdx = 4;
 inline constexpr int32_t kQReadyIdx = 0;
 inline constexpr int32_t kQBeginTimerIdx = 1;
 inline constexpr int32_t kQEndTimerIdx = 2;
+inline constexpr int32_t kRefineQReadyIdx = 3;
+inline constexpr int32_t kRefineQBeginTimerIdx = 4;
+inline constexpr int32_t kRefineQEndTimerIdx = 5;
 inline constexpr int32_t kTopkReadyIdx = 8;
 inline constexpr int32_t kWaitEnterTimerIdx = 9;
 inline constexpr int32_t kWaitExitTimerIdx = 10;
 inline constexpr int32_t kMergeDoneTimerIdx = 11;
 inline constexpr int32_t kCtaDoneIdx = 12;
+inline constexpr int32_t kStage1DoneIdx = 13;
 
 }  // namespace c4_mailbox_layout
 
@@ -208,6 +212,26 @@ c4_publish_q_ready_kernel(const uint64_t* step_ctrl, uint64_t* mailbox_sync, int
     sync[c4_mailbox_layout::kQEndTimerIdx] = globaltimer_ns();
   }
   st_release_sys_u64(&sync[c4_mailbox_layout::kQReadyIdx], seq);
+}
+
+__global__ void c4_record_refine_q_begin_kernel(
+    const uint64_t* step_ctrl, uint64_t* mailbox_sync, int64_t sync_stride, int32_t slot_idx) {
+  using namespace device::c4_mailbox;
+  if (ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kSampleActiveIdx]) != 0) {
+    uint64_t* sync = mailbox_sync + static_cast<int64_t>(slot_idx) * sync_stride;
+    sync[c4_mailbox_layout::kRefineQBeginTimerIdx] = globaltimer_ns();
+  }
+}
+
+__global__ void c4_publish_refine_q_ready_kernel(
+    const uint64_t* step_ctrl, uint64_t* mailbox_sync, int64_t sync_stride, int32_t slot_idx) {
+  using namespace device::c4_mailbox;
+  const uint64_t seq = ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kStepSeqIdx]);
+  uint64_t* sync = mailbox_sync + static_cast<int64_t>(slot_idx) * sync_stride;
+  if (ld_acquire_sys_u64(&step_ctrl[c4_mailbox_layout::kSampleActiveIdx]) != 0) {
+    sync[c4_mailbox_layout::kRefineQEndTimerIdx] = globaltimer_ns();
+  }
+  st_release_sys_u64(&sync[c4_mailbox_layout::kRefineQReadyIdx], seq);
 }
 
 __global__ void c4_record_step_timer_kernel(uint64_t* step_ctrl, int32_t field_idx) {
@@ -705,6 +729,46 @@ struct C4MailboxOps {
     CHECK_HOST(slot_idx >= 0 && slot_idx < L.unwrap());
     LaunchKernel(1, 1, device.unwrap())(
         c4_publish_q_ready_kernel,
+        static_cast<const uint64_t*>(step_ctrl.data_ptr()),
+        static_cast<uint64_t*>(mailbox_sync.data_ptr()),
+        mailbox_sync.stride(0),
+        slot_idx);
+  }
+
+  static void record_refine_q_begin(
+      const tvm::ffi::TensorView step_ctrl, const tvm::ffi::TensorView mailbox_sync, int32_t slot_idx) {
+    using namespace host;
+    auto L = SymbolicSize{"num_layers"};
+    auto S = SymbolicSize{"sync_qwords"};
+    auto device = SymbolicDevice{};
+    TensorMatcher({-1}).with_strides({1}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device).verify(step_ctrl);
+    TensorMatcher({L, S}).with_strides({-1, 1}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device).verify(
+        mailbox_sync);
+    CHECK_HOST(step_ctrl.size(0) >= c4_mailbox_layout::kStepCtrlQwords);
+    CHECK_HOST(S.unwrap() >= c4_mailbox_layout::kMailboxSyncQwords);
+    CHECK_HOST(slot_idx >= 0 && slot_idx < L.unwrap());
+    LaunchKernel(1, 1, device.unwrap())(
+        c4_record_refine_q_begin_kernel,
+        static_cast<const uint64_t*>(step_ctrl.data_ptr()),
+        static_cast<uint64_t*>(mailbox_sync.data_ptr()),
+        mailbox_sync.stride(0),
+        slot_idx);
+  }
+
+  static void publish_refine_q_ready(
+      const tvm::ffi::TensorView step_ctrl, const tvm::ffi::TensorView mailbox_sync, int32_t slot_idx) {
+    using namespace host;
+    auto L = SymbolicSize{"num_layers"};
+    auto S = SymbolicSize{"sync_qwords"};
+    auto device = SymbolicDevice{};
+    TensorMatcher({-1}).with_strides({1}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device).verify(step_ctrl);
+    TensorMatcher({L, S}).with_strides({-1, 1}).with_dtype<int64_t, uint64_t>().with_device<kDLGPU>(device).verify(
+        mailbox_sync);
+    CHECK_HOST(step_ctrl.size(0) >= c4_mailbox_layout::kStepCtrlQwords);
+    CHECK_HOST(S.unwrap() >= c4_mailbox_layout::kMailboxSyncQwords);
+    CHECK_HOST(slot_idx >= 0 && slot_idx < L.unwrap());
+    LaunchKernel(1, 1, device.unwrap())(
+        c4_publish_refine_q_ready_kernel,
         static_cast<const uint64_t*>(step_ctrl.data_ptr()),
         static_cast<uint64_t*>(mailbox_sync.data_ptr()),
         mailbox_sync.stride(0),

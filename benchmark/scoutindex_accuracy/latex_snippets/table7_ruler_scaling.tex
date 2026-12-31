@@ -1,0 +1,16 @@
+% [PLACEHOLDER PREVIEW]
+
+\begin{table}[t]
+\centering\small
+\caption{DeepSeek-V4-Flash RULER 13-task average accuracy across 16K--256K context lengths.}
+\label{tab:ruler_scaling}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Configuration} & \textbf{16K} & \textbf{32K} & \textbf{64K} & \textbf{128K} & \textbf{256K} \\
+\midrule
+Exact GPU Indexer & 95.40 & 94.10 & 91.80 & 88.40 & 83.20 \\
+Layer-Ahead Only ($\alpha=1$) & 92.80 & 90.40 & 86.70 & 81.90 & 75.10 \\
+\textbf{ScoutIndex Full ($\alpha=2$)} & 95.30 & 94.00 & 91.60 & 88.10 & 82.90 \\
+\bottomrule
+\end{tabular}
+\end{table}

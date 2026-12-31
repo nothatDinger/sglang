@@ -4153,12 +4153,18 @@ class DeepseekV4Model(nn.Module):
             if _is_cuda
             else None,
         )
-        if envs.SGLANG_INDEX_LAYER_AHEAD.get():
+        if (
+            envs.SGLANG_INDEX_LAYER_AHEAD.get()
+            or envs.SGLANG_DEBUG_C4_INDEX_FIDELITY_DIR.get()
+        ):
             from sglang.srt.layers.attention.dsv4.cpu_indexer import (
                 link_index_prediction_layers,
             )
 
-            link_index_prediction_layers(self.layers[self.start_layer : self.end_layer])
+            link_index_prediction_layers(
+                self.layers[self.start_layer : self.end_layer],
+                shadow_only=not envs.SGLANG_INDEX_LAYER_AHEAD.get(),
+            )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:

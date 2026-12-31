@@ -42,19 +42,25 @@ inline constexpr int kStepCtrlQwords = 8;
 // Per-predicted-layer sync uint64_t[16] (two 64-byte cache lines):
 // Cache line 0 (GPU -> CPU):
 //   [0] = q_ready_seq, [1] = q_begin_globaltimer_ns, [2] = q_end_globaltimer_ns
+//   [3] = refine_q_ready_seq, [4] = refine_q_begin_globaltimer_ns,
+//   [5] = refine_q_end_globaltimer_ns
 // Cache line 1 (CPU -> GPU & main-stream timing):
 //   [8] = topk_ready_seq, [9] = wait_enter_globaltimer_ns,
 //   [10] = wait_exit_globaltimer_ns, [11] = merge_done_globaltimer_ns,
-//   [12] = cta_done_counter
+//   [12] = cta_done_counter, [13] = stage1_done_seq
 inline constexpr int kMailboxSyncQwords = 16;
 inline constexpr int kQReadyIdx = 0;
 inline constexpr int kQBeginTimerIdx = 1;
 inline constexpr int kQEndTimerIdx = 2;
+inline constexpr int kRefineQReadyIdx = 3;
+inline constexpr int kRefineQBeginTimerIdx = 4;
+inline constexpr int kRefineQEndTimerIdx = 5;
 inline constexpr int kTopkReadyIdx = 8;
 inline constexpr int kWaitEnterTimerIdx = 9;
 inline constexpr int kWaitExitTimerIdx = 10;
 inline constexpr int kMergeDoneTimerIdx = 11;
 inline constexpr int kCtaDoneIdx = 12;
+inline constexpr int kStage1DoneIdx = 13;
 
 inline int64_t monotonic_ns() {
 #ifdef CLOCK_MONOTONIC
@@ -299,7 +305,12 @@ struct LayerHostStats {
   double q_wait_ms = 0.0;
   double score_ms = 0.0;
   double select_ms = 0.0;
+  double prepack_ms = 0.0;
+  double refine_wait_ms = 0.0;
+  double refine_score_ms = 0.0;
+  double refine_select_ms = 0.0;
   double cpu_ms = 0.0;
+  float refine_alpha = 1.0f;
   int64_t submit_ns = 0;
   bool amx = false;
   int64_t avx512_topk_rows = 0;

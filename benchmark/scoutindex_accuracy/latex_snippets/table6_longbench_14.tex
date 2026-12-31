@@ -1,0 +1,29 @@
+% [PLACEHOLDER PREVIEW]
+
+\begin{table}[t]
+\centering\small
+\caption{DeepSeek-V4-Flash accuracy on LongBench (14 non-overlapping tasks): Exact GPU vs. ScoutIndex (all sparse layers, $\alpha=2$, \texttt{in\_graph}).}
+\label{tab:longbench14}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Task} & \textbf{Exact GPU} & \textbf{ScoutIndex ($\alpha=2$)} & \textbf{$\Delta$} \\
+\midrule
+qasper & 49.60 & 49.50 & -0.10 \\
+multifieldqa\_en & 56.20 & 56.10 & -0.10 \\
+hotpotqa & 62.40 & 62.20 & -0.20 \\
+2wikimqa & 58.80 & 58.70 & -0.10 \\
+musique & 44.50 & 44.30 & -0.20 \\
+dureader & 39.20 & 39.10 & -0.10 \\
+multi\_news & 28.40 & 28.40 & +0.00 \\
+qmsum & 26.80 & 26.70 & -0.10 \\
+vcsum & 21.50 & 21.40 & -0.10 \\
+triviaqa & 91.20 & 91.10 & -0.10 \\
+samsum & 45.70 & 45.60 & -0.10 \\
+passage\_count & 76.00 & 75.80 & -0.20 \\
+passage\_retrieval\_en & 96.50 & 96.40 & -0.10 \\
+lcc & 68.30 & 68.20 & -0.10 \\
+\midrule
+\textbf{Average (14 Tasks)} & \textbf{54.65} & \textbf{54.54} & \textbf{-0.11} \\
+\bottomrule
+\end{tabular}
+\end{table}

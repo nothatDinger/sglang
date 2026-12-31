@@ -2231,6 +2231,27 @@ class Envs:
     # phase relative to four-token writes and page boundaries.
     SGLANG_DSV4_C4_TIMING_DIR = EnvStr(None)
     SGLANG_DSV4_C4_TIMING_EVERY = EnvInt(37)
+    # Two-stage exact CPU refinement for HiSparse C4 lookahead decode:
+    # Stage 1 selects ceil(alpha * K) candidates with the predicted query and
+    # pre-packs their raw keys into L2; Stage 2 re-ranks them with the exact
+    # target-layer query. alpha == 1.0 disables refinement (default).
+    SGLANG_DSV4_C4_REFINE_ALPHA = EnvFloat(1.0)
+    # Comma-separated list of offloaded sparse layers receiving two-stage
+    # refinement: "all", "none", or layer specs such as "csa:1,3,5-8" (1-based
+    # CSA ordinal among the 21 CSA layers) or raw model layer ids "3,7,11".
+    SGLANG_DSV4_C4_REFINE_LAYERS = EnvStr("all")
+    # Opt-in per-layer index fidelity recorder for accuracy analysis across all
+    # sparse layers (cos_sim, multi-alpha shortlist recall, refined top-k
+    # overlap, and score mass recall; requires eager mode when capturing).
+    SGLANG_DEBUG_C4_INDEX_FIDELITY_DIR = EnvStr(None)
+    SGLANG_DEBUG_C4_INDEX_FIDELITY_EVERY = EnvInt(16)
+    SGLANG_DEBUG_C4_INDEX_FIDELITY_ALPHAS = EnvTuple(
+        ("1.0", "1.25", "1.5", "2.0", "2.5", "3.0", "4.0")
+    )
+    # Optional JSON control file polled between decode steps (mtime-cached) to
+    # hot-switch {"mode": "exact"|"ahead"|"refine", "alpha": float,
+    # "refine_layers": "all"|"none"|"csa:k", "tag": "..."} without restart.
+    SGLANG_DEBUG_C4_REFINE_CONTROL_FILE = EnvStr(None)
     # OpenMP threads per rank for HiSparse C4 decode scoring. Zero divides the
     # available CPU budget among this node's model workers.
     SGLANG_DSV4_CPU_INDEXER_THREADS = EnvInt(0)

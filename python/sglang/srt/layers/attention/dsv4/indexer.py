@@ -571,6 +571,34 @@ def _collect_predicted_csa_chain(
     return tuple(chain)
 
 
+def _collect_predicted_csa_chain_and_alphas(
+    first_indexer: Any,
+    policy: Any,
+) -> tuple[tuple[tuple[int, float, bool], ...], tuple[float, ...]]:
+    chain: list[tuple[int, float, bool]] = []
+    alphas: list[float] = []
+    ref = getattr(first_indexer, "next_index_attention", None)
+    slot_ord = 1
+    while ref is not None:
+        attn = ref()
+        if attn is None:
+            break
+        idx = attn.indexer
+        lid = int(attn.layer_id)
+        csa_idx = int(getattr(idx, "csa_idx", slot_ord))
+        chain.append(
+            (
+                lid,
+                float(idx.weight_scale),
+                bool(getattr(idx, "use_fp4_indexer", False)),
+            )
+        )
+        alphas.append(float(policy.alpha_for_layer(lid, csa_idx)))
+        slot_ord += 1
+        ref = getattr(idx, "next_index_attention", None)
+    return tuple(chain), tuple(alphas)
+
+
 class C4IndexerBackendMixin:
     def __init__(self):
         super().__init__()
@@ -862,35 +890,98 @@ class C4IndexerBackendMixin:
         if positions.shape[0] != num_queries:
             positions = positions[:num_queries]
 
+        from sglang.srt.layers.attention.dsv4.c4_fidelity_recorder import (
+            get_c4_fidelity_recorder,
+            get_hot_refine_controller,
+        )
+
+        hisparse_coordinator = self.hisparse_coordinator
+        hisparse_decode = (
+            hisparse_coordinator is not None and forward_batch.forward_mode.is_decode()
+        )
+        is_capturing = (get_breakable_capture_recorder() is not None) or (
+            x.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        )
+        csa_idx = int(getattr(c4_indexer, "csa_idx", -1))
+        prev_csa_layer_id = int(getattr(c4_indexer, "prev_csa_layer_id", -1))
+        refine_controller = get_hot_refine_controller()
+        if csa_idx == 0 or not getattr(forward_batch, "_c4_policy_refreshed", False):
+            policy = refine_controller.refresh_step()
+            forward_batch._c4_refine_policy = policy
+            forward_batch._c4_policy_refreshed = True
+        else:
+            policy = forward_batch._c4_refine_policy
+
+        fidelity_recorder = get_c4_fidelity_recorder()
+        fidelity_sampled = (
+            hisparse_decode
+            and (not is_capturing)
+            and fidelity_recorder.begin_decode_step(
+                forward_batch, policy, csa_idx=csa_idx
+            )
+        )
+        layer_alpha = (
+            policy.alpha_for_layer(int(c4_indexer.layer_id), csa_idx)
+            if csa_idx >= 1
+            else 1.0
+        )
+
+        def _prepare_exact_query(skip_comp: bool):
+            if enable_multi_stream:
+                return self._forward_prepare_multi_stream(
+                    x=x,
+                    q_lora=q_lora,
+                    c4_indexer=c4_indexer,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    alt_streams=alt_streams,
+                    q_lora_ready=q_lora_ready,
+                    skip_compressor=skip_comp,
+                )
+            assert q_lora_ready is None
+            return self._forward_prepare_normal(
+                x=x,
+                q_lora=q_lora,
+                c4_indexer=c4_indexer,
+                positions=positions,
+                forward_batch=forward_batch,
+                skip_compressor=skip_comp,
+                q_lora_quant=q_lora_quant,
+            )
+
         prediction = (
             IndexPrediction.take(forward_batch, c4_indexer.layer_id)
             if cpu_indexer is not None
             else None
         )
+        shadow_pred_operands = None
+        if (
+            prediction is not None
+            and policy.mode == "exact"
+            and (not is_capturing)
+            and prediction.mailbox_slot is None
+        ):
+            shadow_pred_operands = prediction.operands
+            prediction = None
+
+        q_exact_operands = None
+        q_pred_for_log = None
+        w_pred_for_log = None
         if prediction is not None:
             q_indexer, weights = prediction.operands
-        elif enable_multi_stream:
-            q_indexer, weights = self._forward_prepare_multi_stream(
-                x=x,
-                q_lora=q_lora,
-                c4_indexer=c4_indexer,
-                positions=positions,
-                forward_batch=forward_batch,
-                alt_streams=alt_streams,
-                q_lora_ready=q_lora_ready,
-                skip_compressor=skip_prepare_compressor,
-            )
+            q_pred_for_log, w_pred_for_log = q_indexer, weights
+            if layer_alpha > 1.0 or fidelity_sampled:
+                q_exact_operands = _prepare_exact_query(skip_comp=True)
         else:
-            assert q_lora_ready is None
-            q_indexer, weights = self._forward_prepare_normal(
-                x=x,
-                q_lora=q_lora,
-                c4_indexer=c4_indexer,
-                positions=positions,
-                forward_batch=forward_batch,
-                skip_compressor=skip_prepare_compressor,
-                q_lora_quant=q_lora_quant,
-            )
+            q_indexer, weights = _prepare_exact_query(skip_comp=skip_prepare_compressor)
+            q_exact_operands = (q_indexer, weights)
+            if fidelity_sampled:
+                shadow_pred = getattr(forward_batch, "_shadow_index_prediction", None)
+                if shadow_pred is not None and shadow_pred[0] == c4_indexer.layer_id:
+                    q_pred_for_log, w_pred_for_log = shadow_pred[1], shadow_pred[2]
+                    forward_batch._shadow_index_prediction = None
+                elif shadow_pred_operands is not None:
+                    q_pred_for_log, w_pred_for_log = shadow_pred_operands
 
         query_rows = (
             q_indexer[0].shape[0] if c4_indexer.use_fp4_indexer else q_indexer.shape[0]
@@ -900,11 +991,6 @@ class C4IndexerBackendMixin:
         )
         indexer_capturer = get_global_indexer_capturer()
         capture_enabled = indexer_capturer is not None
-
-        hisparse_coordinator = self.hisparse_coordinator
-        hisparse_decode = (
-            hisparse_coordinator is not None and forward_batch.forward_mode.is_decode()
-        )
 
         raw_indices = None
         if core_metadata.c4_sparse_raw_indices is not None:
@@ -916,14 +1002,17 @@ class C4IndexerBackendMixin:
                 : c4_sparse_page_indices.size(0)
             ]
 
+        preshuffle = aiter_can_use_preshuffle_paged_mqa()
         if cpu_indexer is not None:
             assert hisparse_decode and raw_indices is not None
-            preshuffle = aiter_can_use_preshuffle_paged_mqa()
             target_ref = getattr(c4_indexer, "next_index_attention", None)
+            if policy.mode == "exact" and not is_capturing:
+                target_ref = None
             in_graph_active = (
                 prediction is not None and prediction.mailbox_slot is not None
             )
             in_graph_chain: tuple[tuple[int, float, bool], ...] = ()
+            in_graph_refine_alphas: tuple[float, ...] = ()
             graph_mode = "baseline"
             if (
                 target_ref is not None or in_graph_active
@@ -937,7 +1026,9 @@ class C4IndexerBackendMixin:
                 if in_graph_active:
                     graph_mode = "in_graph"
                 elif configured_mode == "in_graph" and target_ref is not None:
-                    in_graph_chain = _collect_predicted_csa_chain(c4_indexer)
+                    in_graph_chain, in_graph_refine_alphas = (
+                        _collect_predicted_csa_chain_and_alphas(c4_indexer, policy)
+                    )
                     if in_graph_chain and cpu_indexer.can_use_in_graph(
                         token_to_kv_pool, c4_indexer.layer_id, raw_indices.device
                     ):
@@ -969,6 +1060,23 @@ class C4IndexerBackendMixin:
                         in_graph_chain=in_graph_chain,
                         fp8_dtype=FP8_DTYPE,
                         preshuffle=preshuffle,
+                        refine_alphas=in_graph_refine_alphas,
+                    )
+                if (
+                    prediction is not None
+                    and graph_mode == "in_graph"
+                    and layer_alpha > 1.0
+                    and q_exact_operands is not None
+                ):
+                    # Launch Stage-2 exact query D2H immediately so Stage-2 CPU
+                    # re-ranking overlaps with next-layer query prediction and
+                    # this layer's key compressor on GPU.
+                    prediction.refine_alpha = layer_alpha
+                    cpu_indexer.stage_refine_query_in_graph(
+                        prediction,
+                        q_exact_operands[0],
+                        q_exact_operands[1],
+                        raw_indices.shape,
                     )
                 in_graph_stage0 = None
                 prefetch_next = (
@@ -1051,7 +1159,10 @@ class C4IndexerBackendMixin:
                         forward_batch.req_pool_indices.numel(),
                         raw_indices.shape,
                     )
-                stage_with_topk = graph_mode != "baseline"
+                elif layer_alpha > 1.0 and q_exact_operands is not None:
+                    prediction.exact_operands = q_exact_operands
+                    prediction.refine_alpha = layer_alpha
+                stage_with_topk = graph_mode != "baseline" and target_ref is not None
 
                 def predict_next():
                     target = target_ref()
@@ -1109,6 +1220,46 @@ class C4IndexerBackendMixin:
                     indexer_metadata.prefill_index.finish_layer(
                         (id(token_to_kv_pool), c4_indexer.layer_id)
                     )
+
+        if fidelity_sampled and q_exact_operands is not None:
+            # In Teacher-Forced exact mode, stage shadow prediction for next CSA.
+            if getattr(forward_batch, "index_prediction", None) is None:
+                shadow_target_ref = getattr(
+                    c4_indexer, "shadow_next_index_attention", None
+                )
+                if shadow_target_ref is not None:
+                    shadow_target = shadow_target_ref()
+                    if shadow_target is not None:
+                        sp_q, sp_w = shadow_target.predict_index_query(x, positions)
+                        forward_batch._shadow_index_prediction = (
+                            shadow_target.layer_id,
+                            sp_q,
+                            sp_w,
+                        )
+            fidelity_recorder.record_layer(
+                layer_id=c4_indexer.layer_id,
+                csa_idx=csa_idx,
+                prev_csa_layer_id=prev_csa_layer_id,
+                policy=policy,
+                effective_alpha=layer_alpha if prediction is not None else 1.0,
+                q_exact=q_exact_operands[0],
+                w_exact=q_exact_operands[1],
+                q_pred=q_pred_for_log,
+                w_pred=w_pred_for_log,
+                token_to_kv_pool=token_to_kv_pool,
+                page_table=indexer_metadata.page_table,
+                compressed_seq_lens=indexer_metadata.compressed_seq_lens,
+                page_size=indexer_metadata.compressed_page_size,
+                topk=int(c4_sparse_page_indices.size(1)),
+                fp8_dtype=FP8_DTYPE,
+                preshuffle=preshuffle,
+                weight_scale=c4_indexer.weight_scale,
+                actual_raw_indices=raw_indices,
+                num_threads=cpu_indexer.num_threads if cpu_indexer is not None else 4,
+                trajectory_mode="teacher_forced"
+                if (cpu_indexer is None or policy.mode == "exact")
+                else "closed_loop",
+            )
 
         if hisparse_coordinator is not None:
             if hisparse_decode:
