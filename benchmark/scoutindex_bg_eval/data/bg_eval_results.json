@@ -23,7 +23,7 @@
       },
       {
         "model": "DeepSeek-V4-Flash (4:1 C4)",
-        "sparse_layers": "21 CSA (of 61)",
+        "sparse_layers": "21 CSA (of 46)",
         "indexer_precision": "FP8 (128 B + 4 B scale)",
         "indexer_k_mib": 86.62,
         "hot_kv_mib": 48.74,
@@ -187,15 +187,88 @@
       "context_len": 131072,
       "load_format": "dummy",
       "gpus": "0-3 (NUMA0)",
-      "batch_sizes": [2, 3, 4, 5, 6, 7, 8],
-      "samples": [18, 17, 11, 3, 1, 9, 3],
-      "tpot_ms": [10.284, 13.222, 15.028, 12.306, 11.681, 15.625, 16.397],
-      "graph_ms": [10.242, 13.166, 14.986, 12.250, 11.634, 15.563, 16.347],
-      "launch_overhead_ms": [0.043, 0.056, 0.042, 0.056, 0.047, 0.061, 0.050],
-      "gpu_1layer_ms": [0.168, 0.216, 0.246, 0.201, 0.191, 0.255, 0.268],
-      "maskable_window_ms": [0.637, 0.729, 0.659, 0.722, 0.779, 0.844, 0.927],
-      "cpu_score_ms": [0.166, 0.199, 0.201, 0.378, 0.377, 0.377, 0.394],
-      "cpu_select_ms": [0.020, 0.021, 0.019, 0.025, 0.022, 0.026, 0.025]
+      "batch_sizes": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "samples": [
+        18,
+        17,
+        11,
+        3,
+        1,
+        9,
+        3
+      ],
+      "tpot_ms": [
+        10.284,
+        13.222,
+        15.028,
+        12.306,
+        11.681,
+        15.625,
+        16.397
+      ],
+      "graph_ms": [
+        10.242,
+        13.166,
+        14.986,
+        12.25,
+        11.634,
+        15.563,
+        16.347
+      ],
+      "launch_overhead_ms": [
+        0.043,
+        0.056,
+        0.042,
+        0.056,
+        0.047,
+        0.061,
+        0.05
+      ],
+      "gpu_1layer_ms": [
+        0.223,
+        0.286,
+        0.326,
+        0.266,
+        0.253,
+        0.338,
+        0.355
+      ],
+      "maskable_window_ms": [
+        0.637,
+        0.729,
+        0.659,
+        0.722,
+        0.779,
+        0.844,
+        0.927
+      ],
+      "cpu_score_ms": [
+        0.166,
+        0.199,
+        0.201,
+        0.378,
+        0.377,
+        0.377,
+        0.394
+      ],
+      "cpu_select_ms": [
+        0.02,
+        0.021,
+        0.019,
+        0.025,
+        0.022,
+        0.026,
+        0.025
+      ],
+      "num_total_layers": 46
     }
   },
   "bg3_cpu_indexer_latency": {
@@ -218,7 +291,7 @@
       31.458,
       68.219,
       133.426,
-      260.280
+      260.28
     ],
     "naive_pytorch_topk_ms": [
       0.284,
@@ -229,7 +302,7 @@
     ],
     "cpp_fp32_dot_nth_elem_ms": [
       0.764,
-      5.980,
+      5.98,
       11.615,
       22.867,
       46.171
@@ -249,17 +322,18 @@
       0.168
     ],
     "gpu_ref_measured_bs8_tp4": {
-      "gpu_single_layer_ms": 0.268,
+      "gpu_single_layer_ms": 0.355,
       "gpu_inter_sparse_window_ms": 0.927,
-      "launch_overhead_ms": 0.050,
-      "note": "Measured on DeepSeek-V4-Flash (in_graph, TP=4, cap=8, L=128K); lower bound for larger batches."
+      "launch_overhead_ms": 0.05,
+      "note": "Measured on DeepSeek-V4-Flash (in_graph, TP=4, cap=8, L=128K); lower bound for larger batches.",
+      "num_total_layers": 46
     },
     "gpu_single_layer_ms": [
-      0.268,
-      0.268,
-      0.268,
-      0.268,
-      0.268
+      0.355,
+      0.355,
+      0.355,
+      0.355,
+      0.355
     ],
     "gpu_inter_sparse_window_avg_ms": [
       0.927,
@@ -332,25 +406,94 @@
     ]
   },
   "bg5_hbm_pool_imbalance": {
-    "hbm_kv_budget_per_rank_gb": 18.5,
-    "tp_size": 8,
+    "is_placeholder": false,
+    "source": "real_sglang_startup_logs",
+    "tp_size": 4,
+    "mem_fraction_static": 0.8,
+    "load_format": "dummy",
+    "model_layers_c128_swa_c4": [
+      20,
+      46,
+      21
+    ],
+    "sliding_window": 128,
+    "lcm_geometry": {
+      "layers_c128_swa_c4": [
+        20,
+        46,
+        21
+      ],
+      "stripes": 23,
+      "unit_bytes": 449280,
+      "pages_per_block_c128_swa_c4": [
+        520,
+        3,
+        24
+      ],
+      "physical_block_mib": 19.71,
+      "stripe_efficiency_pct": {
+        "Full_C128": 87.0,
+        "SWA": 100.0,
+        "Hot_KV_C4": 91.3
+      },
+      "total_blocks_in_budget": 868
+    },
+    "cfg3_measured_runs": [
+      {
+        "target_ctx": 131072,
+        "target_requests": 45,
+        "max_running_requests": 159,
+        "hbm_utilization_pct": 99.6,
+        "blocks_full_swa_c4": [
+          45,
+          770,
+          53
+        ],
+        "total_blocks": 868
+      },
+      {
+        "target_ctx": 262144,
+        "target_requests": 22,
+        "max_running_requests": 157,
+        "hbm_utilization_pct": 98.4,
+        "blocks_full_swa_c4": [
+          44,
+          752,
+          58
+        ],
+        "total_blocks": 854
+      }
+    ],
+    "pool_capacities_pages": {
+      "hisparse_gpu_idx_static": [
+        23382,
+        2338,
+        779
+      ],
+      "cpu_offload_static": [
+        28113,
+        2811,
+        937
+      ],
+      "scoutindex_shared_blocks": 868
+    },
     "static_pool_utilization_at_saturation_pct": {
       "33K Short Burst (Static Pools)": {
-        "Hot_KV_C4": 100.0,
-        "SWA": 98.0,
-        "Full_C128": 26.1,
+        "Hot_KV_C4": 99.8,
+        "SWA": 3.9,
+        "Full_C128": 26.0,
         "bottleneck_pool": "Hot_KV_C4"
       },
       "256K Ultra-Long (Static Pools)": {
-        "Hot_KV_C4": 49.7,
-        "SWA": 48.8,
-        "Full_C128": 99.9,
+        "Hot_KV_C4": 49.0,
+        "SWA": 1.9,
+        "Full_C128": 98.4,
         "bottleneck_pool": "Full_C128"
       },
       "ScoutIndex Unified LCM Pool": {
         "Hot_KV_C4": 99.9,
         "SWA": 100.0,
-        "Full_C128": 99.9,
+        "Full_C128": 100.0,
         "bottleneck_pool": "Unified Arena (Zero Stranded HBM)"
       }
     },
@@ -361,19 +504,19 @@
         "256K Ultra-Long"
       ],
       "HiSparse (GPU Indexer-K + Static Pools)": [
-        158,
-        157,
-        78
+        45,
+        45,
+        22
       ],
       "CPU Index-Offload + Static Pools (ratio)": [
-        392,
-        389,
-        195
+        55,
+        54,
+        27
       ],
       "ScoutIndex (CPU Index-Offload + Shared LCM Pool)": [
-        491,
-        358,
-        262
+        531,
+        367,
+        259
       ]
     }
   }

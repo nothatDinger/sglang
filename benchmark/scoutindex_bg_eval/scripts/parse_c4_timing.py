@@ -137,8 +137,8 @@ def main() -> None:
     parser.add_argument(
         "--num-total-layers",
         type=int,
-        default=61,
-        help="Total decoder layers in model (61 for DeepSeek-V4-Flash)",
+        default=46,
+        help="Total decoder layers in model (46 for DeepSeek-V4-Flash)",
     )
     parser.add_argument("--dump-summary-json", type=Path, default=None)
     args = parser.parse_args()

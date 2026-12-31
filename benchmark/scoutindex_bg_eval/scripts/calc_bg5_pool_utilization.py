@@ -49,7 +49,7 @@ class ModelPoolSpec:
     layers: tuple[int, int, int]  # (num_c128_layers, num_swa_layers [= total], num_c4_layers)
     attn_head_dim: int = 512      # qk_nope_head_dim (448) + qk_rope_head_dim (64)
     indexer_head_dim: int = 128
-    sliding_window: int = 512
+    sliding_window: int = 128
     compress_state_dtype_bytes: int = 4  # SGLANG_DSV4_COMPRESS_STATE_DTYPE default="float32"
     page_size: int = 256
     device_buffer_c4_slots: int = 1024
@@ -548,7 +548,7 @@ def main() -> None:
     parser.add_argument(
         "--layers",
         type=str,
-        default="21,42,21",
+        default="20,46,21",
         help="Model layer tuple 'num_c128,num_total_swa,num_c4' (overridden by --model-config)",
     )
     parser.add_argument(

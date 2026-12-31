@@ -625,10 +625,10 @@ def plot_fig7_hbm_pools(data: dict[str, Any], fig_dir: Path, is_ph: bool) -> Non
             ax1.text(
                 bar.get_x() + bar.get_width() / 2,
                 h + 1.8,
-                f"{h:.0f}%",
+                f"{h:.0f}",
                 ha="center",
                 va="bottom",
-                fontsize=5.6,
+                fontsize=5.8,
             )
 
     ax1.set_xticks(x1)

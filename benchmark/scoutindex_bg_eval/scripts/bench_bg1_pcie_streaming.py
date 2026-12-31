@@ -63,7 +63,7 @@ MODEL_SPECS: list[ModelIndexSpec] = [
     ModelIndexSpec(
         key="DS-V4-Flash",
         display_name="DeepSeek-V4-Flash (4:1 C4)",
-        sparse_layers_desc="21 CSA (of 61)",
+        sparse_layers_desc="21 CSA (of 46)",
         precision_desc="FP8 (128 B + 4 B scale)",
         num_unique_index_layers=21,
         compress_ratio=4,
